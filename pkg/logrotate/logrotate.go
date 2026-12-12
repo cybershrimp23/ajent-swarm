@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"time"
 )
 
 // ErrClosed reports a Write attempt after Close.
@@ -17,7 +18,9 @@ var ErrClosed = errors.New("log writer is closed")
 
 // Writer is an append-mode io.Writer that rotates its file once a write would
 // push it past max bytes, keeping at most backups numbered archives beside it
-// (path.1 newest .. path.N oldest). max of 0 disables rotation.
+// (path.1 newest .. path.N oldest). max of 0 disables rotation. A failed
+// rotation never wedges the writer: logging continues against the live file,
+// or recovers on a later Write after the live file could not be reopened.
 type Writer struct {
 	mu      sync.Mutex
 	path    string
@@ -25,38 +28,52 @@ type Writer struct {
 	backups int   // archives kept besides the live file
 	file    *os.File
 	size    int64 // current live file size, tracked to avoid a stat per write
+
+	closed      bool      // set by Close; distinct from a rotation failure leaving no file
+	lastFailure string    // last reported error text, so one persistent condition reports once
+	errOut      io.Writer // report sink while no file is open, os.Stderr when nil
 }
 
 // NewWriter opens path for appending, creating it when missing.
 func NewWriter(path string, maxBytes int64, backups int) (*Writer, error) {
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	f, size, err := openLive(path)
 	if err != nil {
-		return nil, fmt.Errorf("open log %s: %w", path, err)
-	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("stat log %s: %w", path, err)
+		return nil, err
 	}
 	return &Writer{
 		path:    path,
 		max:     maxBytes,
 		backups: backups,
 		file:    f,
-		size:    info.Size(),
+		size:    size,
 	}, nil
 }
 
-// Write appends p, rotating first when the cap would be crossed.
+// Write appends p, rotating first when the cap would be crossed. A failed
+// rotation step is reported into the stream and the write still lands on the
+// live file; a writer left without any file retries the reopen each call.
 func (w *Writer) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.file == nil {
+	if w.closed {
 		return 0, ErrClosed
+	}
+	if w.file == nil { // an earlier rotation could not reopen: recover now
+		f, size, err := openLive(w.path)
+		if err != nil {
+			w.reportLocked(err)
+			return 0, err
+		}
+		w.file, w.size = f, size
+		w.lastFailure = ""
 	}
 	if w.max > 0 && w.size+int64(len(p)) > w.max {
 		if err := w.rotateLocked(); err != nil {
-			return 0, err
+			w.reportLocked(err)
+			if w.file == nil {
+				return 0, err // nothing writable yet: retry on a later call
+			}
+			// degraded: the live file survived, keep logging unrotated
 		}
 	}
 	n, err := w.file.Write(p)
@@ -64,10 +81,14 @@ func (w *Writer) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// Close releases the file.
+// Close releases the file. Writes afterward return ErrClosed.
 func (w *Writer) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.closed {
+		return nil
+	}
+	w.closed = true
 	if w.file == nil {
 		return nil
 	}
@@ -76,27 +97,64 @@ func (w *Writer) Close() error {
 	return err
 }
 
-// rotateLocked shifts the archives, moves the live file to path.1 and reopens
-// a fresh one. A failed reopen surfaces to the caller instead of silently
-// dropping logs.
+// rotateLocked shifts the archives, renames the live file to path.1 and opens
+// a fresh one. On failure the writer keeps its last usable handle; only a
+// failed reopen clears w.file so Write can recover on a later call.
 func (w *Writer) rotateLocked() error {
-	if err := w.file.Close(); err != nil {
-		return fmt.Errorf("close log %s: %w", w.path, err)
-	}
 	if err := shiftArchives(w.path, w.backups); err != nil {
-		return err
+		return err // the live file and its handle are untouched
 	}
 	if err := os.Rename(w.path, archivePath(w.path, 1)); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("rotate log %s: %w", w.path, err)
 	}
-	f, err := os.OpenFile(w.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	f, size, err := openLive(w.path)
 	if err != nil {
+		// the handle now points into path.1; drop it so writes never land there
+		_ = w.file.Close()
 		w.file = nil
-		return fmt.Errorf("reopen log %s: %w", w.path, err)
+		return err
 	}
-	w.file = f
-	w.size = 0
+	_ = w.file.Close() // logging moves to the fresh handle either way
+	w.file, w.size = f, size
+	w.lastFailure = ""
 	return nil
+}
+
+// reportLocked writes one line per distinct error to the live stream, falling
+// back to stderr while no file is open. Writing directly avoids re-entering
+// Write through the serving slog handler.
+func (w *Writer) reportLocked(err error) {
+	msg := err.Error()
+	if msg == w.lastFailure {
+		return
+	}
+	w.lastFailure = msg
+	line := time.Now().Format(time.RFC3339) + " logrotate: " + msg + "\n"
+	if f := w.file; f != nil {
+		if n, werr := f.WriteString(line); werr == nil {
+			w.size += int64(n)
+			return
+		}
+	}
+	out := w.errOut
+	if out == nil {
+		out = os.Stderr
+	}
+	_, _ = out.Write([]byte(line))
+}
+
+// openLive opens path for appending and reports its current size.
+func openLive(path string) (*os.File, int64, error) {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, 0, fmt.Errorf("open log %s: %w", path, err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("stat log %s: %w", path, err)
+	}
+	return f, info.Size(), nil
 }
 
 // TruncateRotate copytruncates path once it exceeds maxBytes: content moves to
