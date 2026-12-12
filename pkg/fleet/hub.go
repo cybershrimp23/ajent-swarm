@@ -135,10 +135,14 @@ func (s *subscription) retire() bool {
 	if s.retired {
 		return false
 	}
-	s.retired = true
-	return s.sendLocked(mustJSON(ChildFrame{
+	// staged deltas die with the instance: never flush after the notice, and a
+	// stale pending would merge into a replacement's stream once rehosted
+	s.pending = nil
+	fire := s.sendLocked(mustJSON(ChildFrame{
 		Type: FrameChild, SessionID: s.sessionID, State: ChildGone,
 	}))
+	s.retired = true // raised last so the notice itself still enqueues
+	return fire
 }
 
 // rehost clears the retirement marker so the subscription can greet the next
@@ -227,8 +231,12 @@ func (s *subscription) flushLocked() bool {
 }
 
 // sendLocked enqueues without ever blocking the actor, overflow drops and
-// reports it, so the caller fires onDrop outside the lock.
+// reports it, so the caller fires onDrop outside the lock. Retired
+// subscriptions enqueue nothing.
 func (s *subscription) sendLocked(frame []byte) bool {
+	if s.retired { // the retirement notice was the last frame
+		return false
+	}
 	select {
 	case s.q <- frame:
 		return false

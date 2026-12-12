@@ -205,6 +205,34 @@ func TestHub(t *testing.T) {
 		default:
 		}
 	})
+
+	t.Run("retire_discards_staged_delta", func(t *testing.T) {
+		sub, out, _ := newTestSub(t, "s1")
+
+		// a delta staged inside the coalesce window dies with its instance: the
+		// terminal frame ends the stream and nothing may flush after it
+		sub.publish(ctl.NewEvent(ctl.EventTextDelta, 7, ctl.TextData{Delta: "d"}), nil)
+		require.False(t, sub.retire())
+
+		gone := readFrame(t, out)
+		require.Equal(t, FrameChild, gone.env.Type)
+		assert.Equal(t, ChildGone, gone.env.childState())
+		assert.Nil(t, pollFrame(out))
+
+		// every flush path refuses a retirement: the timer tick and direct enqueues
+		sub.flushTick()
+		sub.mu.Lock()
+		assert.False(t, sub.sendLocked([]byte(`{}`)))
+		sub.mu.Unlock()
+		require.Never(t, func() bool { return pollFrame(out) != nil },
+			2*coalesceWindow, time.Millisecond)
+
+		// adopted by its replacement: a bare init greets, no stale delta ahead of it
+		sub.rehost()
+		require.False(t, sub.greet(mustJSON(InitFrame{Type: FrameInit, SessionID: "s1"}), nil))
+		assert.Equal(t, FrameInit, readFrame(t, out).env.Type)
+		assert.Nil(t, pollFrame(out))
+	})
 }
 
 func pollFrame(in <-chan []byte) []byte {
