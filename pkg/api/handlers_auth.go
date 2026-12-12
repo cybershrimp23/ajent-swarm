@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/jentfoo/ajent-swarm/pkg/auth"
@@ -43,7 +42,7 @@ func (s *apiServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.loginLimiter.Reset(key)
-	http.SetCookie(w, secureCookie(r, s.auth.SessionCookie(token)))
+	http.SetCookie(w, s.auth.SessionCookie(r, token))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -52,7 +51,7 @@ func (s *apiServer) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(auth.SessionCookieName); err == nil && c.Value != "" {
 		_ = s.auth.Logout(r.Context(), c.Value)
 	}
-	http.SetCookie(w, secureCookie(r, s.auth.ClearSessionCookie()))
+	http.SetCookie(w, s.auth.ClearSessionCookie(r))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -143,15 +142,4 @@ func writeRetryAfter(w http.ResponseWriter, wait time.Duration) {
 	w.Header().Set("Retry-After", strconv.Itoa(secs))
 	writeError(w, http.StatusTooManyRequests, "rate_limited",
 		"too many failed attempts; retry later")
-}
-
-// secureCookie marks a cookie Secure when the request arrived over TLS or
-// through a reverse proxy that terminated it, so remote logins keep the
-// credential off plaintext hops. Direct HTTP stays without the flag: an
-// unencrypted origin cannot honor it anyway.
-func secureCookie(r *http.Request, c *http.Cookie) *http.Cookie {
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
-		c.Secure = true
-	}
-	return c
 }

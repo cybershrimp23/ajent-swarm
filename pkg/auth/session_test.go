@@ -1,6 +1,9 @@
 package auth
 
 import (
+	"crypto/tls"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -148,11 +151,68 @@ func TestLogin(t *testing.T) {
 	}
 }
 
+func TestSessionCookie(t *testing.T) {
+	t.Parallel()
+
+	svc, _, _ := newTestAuth(t)
+
+	tests := []struct {
+		name   string
+		tls    bool
+		proto  string // X-Forwarded-Proto when non-empty
+		secure bool
+	}{
+		{name: "plain_http"},
+		{name: "direct_tls", tls: true, secure: true},
+		{name: "forwarded_https", proto: "https", secure: true},
+		{name: "forwarded_https_mixed_case", proto: "HTTPS", secure: true},
+		{name: "forwarded_http", proto: "http"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/me", nil)
+			if tt.tls {
+				req.TLS = &tls.ConnectionState{}
+			}
+			if tt.proto != "" {
+				req.Header.Set("X-Forwarded-Proto", tt.proto)
+			}
+
+			c := svc.SessionCookie(req, "raw-token")
+			assert.Equal(t, SessionCookieName, c.Name)
+			assert.Equal(t, "raw-token", c.Value)
+			assert.True(t, c.HttpOnly)
+			assert.Equal(t, http.SameSiteLaxMode, c.SameSite)
+			assert.Positive(t, c.MaxAge)
+			assert.Equal(t, tt.secure, c.Secure)
+		})
+	}
+}
+
 func TestClearSessionCookie(t *testing.T) {
 	t.Parallel()
 
 	svc, _, _ := newTestAuth(t)
 
-	cleared := svc.ClearSessionCookie()
-	assert.Equal(t, -1, cleared.MaxAge)
+	tests := []struct {
+		name   string
+		tls    bool
+		secure bool
+	}{
+		{name: "plain_http"},
+		{name: "direct_tls", tls: true, secure: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+			if tt.tls {
+				req.TLS = &tls.ConnectionState{}
+			}
+
+			cleared := svc.ClearSessionCookie(req)
+			assert.Equal(t, -1, cleared.MaxAge)
+			assert.Empty(t, cleared.Value)
+			assert.Equal(t, tt.secure, cleared.Secure)
+		})
+	}
 }

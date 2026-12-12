@@ -46,7 +46,7 @@ func (s *Service) Middleware(exempt func(*http.Request) bool) func(http.Handler)
 			if renewed {
 				c, err := r.Cookie(SessionCookieName) // renewed implies the cookie path
 				if err == nil {
-					http.SetCookie(w, s.SessionCookie(c.Value))
+					http.SetCookie(w, s.SessionCookie(r, c.Value))
 				}
 			}
 			next.ServeHTTP(w, r.WithContext(withPrincipal(r.Context(), p)))

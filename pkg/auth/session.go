@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"golang.org/x/crypto/bcrypt"
 
@@ -83,20 +84,25 @@ func (s *Service) Session(ctx context.Context, token string) (Principal, bool, e
 }
 
 // SessionCookie builds the persistent cookie for a raw session token.
-func (s *Service) SessionCookie(raw string) *http.Cookie {
+// Secure follows r: TLS arrival or an https-announcing reverse proxy, so
+// renewal never weakens what login issued.
+func (s *Service) SessionCookie(r *http.Request, raw string) *http.Cookie {
 	return &http.Cookie{
-		Name:     SessionCookieName,
-		Value:    raw,
-		Path:     "/",
-		MaxAge:   int(s.ttl.Seconds()),
+		Name:   SessionCookieName,
+		Value:  raw,
+		Path:   "/",
+		MaxAge: int(s.ttl.Seconds()),
+		// plaintext requests cannot honor the flag, so absence is not a downgrade
+		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode, // blocks cross-site posts, the service is same-origin
 	}
 }
 
-// ClearSessionCookie expires the session cookie client-side.
-func (s *Service) ClearSessionCookie() *http.Cookie {
-	c := s.SessionCookie("")
+// ClearSessionCookie expires the session cookie client-side with the same
+// Secure determination as SessionCookie.
+func (s *Service) ClearSessionCookie(r *http.Request) *http.Cookie {
+	c := s.SessionCookie(r, "")
 	c.MaxAge = -1
 	return c
 }

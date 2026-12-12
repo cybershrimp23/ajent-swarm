@@ -1,10 +1,12 @@
 package auth
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -108,6 +110,66 @@ func TestMiddleware(t *testing.T) {
 
 			assert.Equal(t, http.StatusNoContent, rec.Code)
 		})
+	})
+
+	t.Run("slide_renewal_matches_transport", func(t *testing.T) {
+		tests := []struct {
+			name   string
+			tls    bool
+			proto  string // X-Forwarded-Proto when non-empty
+			secure bool
+		}{
+			{name: "plain_http"},
+			{name: "direct_tls", tls: true, secure: true},
+			{name: "forwarded_https", proto: "https", secure: true},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				svc, _, clock := newTestAuth(t, WithSessionTTL(2*time.Hour, time.Hour))
+				ctx := t.Context()
+				require.NoError(t, svc.EnsureUser(ctx, "jent"))
+				require.NoError(t, svc.SetPassword(ctx, "hunter2"))
+				token, err := svc.Login(ctx, "jent", "hunter2")
+				require.NoError(t, err)
+
+				mux := http.NewServeMux()
+				mux.HandleFunc("GET /api/secret", func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusNoContent)
+				})
+				handler := svc.Middleware(func(*http.Request) bool { return false })(mux)
+
+				call := func() *httptest.ResponseRecorder {
+					req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/secret", nil)
+					req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: token})
+					if tt.tls {
+						req.TLS = &tls.ConnectionState{}
+					}
+					if tt.proto != "" {
+						req.Header.Set("X-Forwarded-Proto", tt.proto)
+					}
+					rec := httptest.NewRecorder()
+					handler.ServeHTTP(rec, req)
+					return rec
+				}
+
+				// inside the slide window nothing is re-issued
+				rec := call()
+				require.Equal(t, http.StatusNoContent, rec.Code)
+				assert.Empty(t, rec.Header().Values("Set-Cookie"))
+
+				clock.Advance(time.Hour + time.Minute) // past the slide interval
+
+				var renewed *http.Cookie
+				for _, c := range call().Result().Cookies() {
+					if c.Name == SessionCookieName {
+						renewed = c
+					}
+				}
+				require.NotNil(t, renewed)
+				assert.Equal(t, token, renewed.Value) // same credential, not a new session
+				assert.Equal(t, tt.secure, renewed.Secure)
+			})
+		}
 	})
 
 	t.Run("middleware_cross_site", func(t *testing.T) {
