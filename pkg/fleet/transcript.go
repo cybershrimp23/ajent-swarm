@@ -164,9 +164,14 @@ func findSavedRow(rows []session.Listed, target string) (session.Listed, error) 
 // ids being ULIDs so they break exact ties in creation order. A rewind
 // leaves the abandoned fork's leaf aging while the live branch kept
 // appending, so the newest leaf converges on where the recording sits.
+// Cursors follow ajent's resolveHead rule: a trailing cursor resolves to its
+// parent, the head resume continues from; cursors never win the scan.
 func recordedTip(entries []session.Entry) string {
 	if len(entries) == 0 {
 		return ""
+	}
+	if tail := entries[len(entries)-1]; tail.Type == session.TypeHead {
+		return tail.ParentID // the rewind was the newest write, nothing landed under it
 	}
 	parents := make(map[string]struct{}, len(entries))
 	for _, e := range entries {
@@ -180,6 +185,9 @@ func recordedTip(entries []session.Entry) string {
 		return !has || e.TS > tip.TS || (e.TS == tip.TS && e.ID > tip.ID)
 	}
 	for _, e := range entries {
+		if e.Type == session.TypeHead { // a cursor is a chain marker, never the tip
+			continue
+		}
 		if _, referenced := parents[e.ID]; referenced {
 			continue
 		}

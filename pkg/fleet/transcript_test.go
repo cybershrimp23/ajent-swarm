@@ -19,6 +19,12 @@ import (
 func ent(id, parent string, ts int64) session.Entry {
 	return session.Entry{ID: id, ParentID: parent, Type: session.TypeMessage, TS: ts}
 }
+
+// cur builds one rewind cursor entry, ajent's chain marker.
+func cur(id, parent string, ts int64) session.Entry {
+	return session.Entry{ID: id, ParentID: parent, Type: session.TypeHead, TS: ts}
+}
+
 func TestTranscript(t *testing.T) {
 	t.Parallel()
 
@@ -48,6 +54,22 @@ func TestTranscript(t *testing.T) {
 			{"cycle_falls_back_to_tail", []session.Entry{
 				ent("a", "b", 1), ent("b", "a", 2),
 			}, "b"},
+			// ajent's resolveHead rule: a trailing cursor resolves to its parent,
+			// matching what resume continues from
+			{"trailing_cursor_names_parent", []session.Entry{
+				ent("a", "", 1), ent("b", "a", 2), cur("c", "a", 3),
+			}, "a"},
+			{"trailing_new_root_cursor", []session.Entry{
+				ent("a", "", 1), ent("b", "a", 2), cur("c", "", 3),
+			}, ""},
+			{"trailing_cursor_unknown_parent", []session.Entry{
+				ent("a", "", 1), cur("k", "ghost", 2),
+			}, "ghost"},
+			{"mid_chain_cursor_not_tip", []session.Entry{
+				ent("a", "", 1), ent("b", "a", 2),
+				cur("k", "a", 3), // the rewind marker, content landed after
+				ent("d", "a", 4), // so the scan looks past it
+			}, "d"},
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
@@ -90,6 +112,14 @@ func TestTranscript(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, entries, 4)
 			assert.Equal(t, "live", recordedTip(entries))
+		})
+
+		t.Run("trailing_cursor_resolves_parent", func(t *testing.T) {
+			writeTranscriptFixture(t, path,
+				ent("a", "", now), ent("b", "a", now+1), cur("c", "a", now+2))
+			entries, _, err := session.Read(path)
+			require.NoError(t, err)
+			assert.Equal(t, "a", recordedTip(entries))
 		})
 	})
 

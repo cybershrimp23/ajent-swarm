@@ -55,18 +55,24 @@ func newLaunchAPI(t *testing.T) (*httptest.Server, *http.Client, string) {
 }
 
 type savedFixture struct {
-	namedID string
-	plainID string
+	namedID  string
+	plainID  string
+	rewindID string
 }
 
-// writeSavedFixtures lays down two transcripts: a named one holding an
-// abandoned fork the tip derivation must skip, and a bare unnamed one.
+// writeSavedFixtures lays down three transcripts: a named one holding an
+// abandoned fork the tip derivation must skip, a bare unnamed one, and one
+// whose last write is a rewind cursor.
 func writeSavedFixtures(t *testing.T, home string) savedFixture {
 	t.Helper()
 	now := time.Now().UnixMilli()
 	dir := filepath.Join(home, "sessions", "proj")
 	require.NoError(t, os.MkdirAll(dir, 0o700))
-	fix := savedFixture{namedID: "01SAVEDNAMED00000001", plainID: "01SAVEDPLAIN0000001"}
+	fix := savedFixture{
+		namedID:  "01SAVEDNAMED00000001",
+		plainID:  "01SAVEDPLAIN0000001",
+		rewindID: "01SAVEDREWIND0000001",
+	}
 
 	write := func(name string, entries ...session.Entry) {
 		var buf []byte
@@ -103,8 +109,16 @@ func writeSavedFixtures(t *testing.T, home string) savedFixture {
 		msgEntry("tip", "m1", "kept", now+5),
 	)
 	write("plain.jsonl", sessEntry(fix.plainID, ""))
+	// ends on a rewind cursor: resume rebuilds r1's chain, the abandoned fork stays off
+	write("rewound.jsonl",
+		sessEntry(fix.rewindID, "rewound-job"),
+		msgEntry("r1", fix.rewindID, "first try", now+1),
+		msgEntry("a2", "r1", "kept answer", now+2),
+		session.Entry{ID: "rc", ParentID: "r1", Type: session.TypeHead, TS: now + 3},
+	)
 	return fix
 }
+
 func TestLaunchHandlers(t *testing.T) {
 	t.Run("saved_sessions_listing", func(t *testing.T) {
 		server, client, home := newLaunchAPI(t)
@@ -112,7 +126,7 @@ func TestLaunchHandlers(t *testing.T) {
 
 		code, rows := callJSON[[]fleet.SavedSession](t, client, server.URL, http.MethodGet, "/api/saved-sessions", nil)
 		require.Equal(t, http.StatusOK, code)
-		require.Len(t, rows, 2)
+		require.Len(t, rows, 3)
 
 		// most recently used first, the named session has the newer entries
 		assert.Equal(t, fix.namedID, rows[0].ID)
@@ -124,8 +138,15 @@ func TestLaunchHandlers(t *testing.T) {
 		assert.False(t, rows[0].Blocked)
 		assert.False(t, rows[0].Live)
 
-		assert.Equal(t, fix.plainID, rows[1].ID)
-		assert.Equal(t, fix.plainID, rows[1].Target) // unnamed rows resume by id
+		// the rewound row counts what resume would rebuild: r1 only, a2 and the
+		// cursor stay off the branch
+		assert.Equal(t, fix.rewindID, rows[1].ID)
+		assert.Equal(t, "rewound-job", rows[1].Name)
+		assert.Equal(t, 1, rows[1].Messages)
+		assert.Equal(t, "first try", rows[1].First)
+
+		assert.Equal(t, fix.plainID, rows[2].ID)
+		assert.Equal(t, fix.plainID, rows[2].Target) // unnamed rows resume by id
 	})
 
 	t.Run("saved_entries_pages", func(t *testing.T) {
@@ -154,6 +175,17 @@ func TestLaunchHandlers(t *testing.T) {
 				http.MethodGet, "/api/saved-sessions/deploy-job/entries", nil)
 			require.Equal(t, http.StatusOK, code)
 			assert.Equal(t, "tip", byName.Head)
+		})
+
+		t.Run("trailing_cursor_matches_listing", func(t *testing.T) {
+			code, page := callJSON[fleet.SavedEntriesPage](t, client, server.URL,
+				http.MethodGet, "/api/saved-sessions/"+fix.rewindID+"/entries", nil)
+			require.Equal(t, http.StatusOK, code)
+			assert.Equal(t, "r1", page.Head) // the cursor resolves to its parent, as resume does
+			assert.Equal(t, []string{fix.rewindID, "r1"}, entryIDs(page.Entries))
+			for _, e := range page.Entries {
+				assert.NotEqual(t, session.TypeHead, e.Type) // no marker row to render unknown
+			}
 		})
 
 		t.Run("unknown_target_is_404", func(t *testing.T) {
