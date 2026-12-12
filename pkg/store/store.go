@@ -7,6 +7,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
+	"path/filepath"
 
 	_ "modernc.org/sqlite"
 )
@@ -27,15 +29,18 @@ type Store struct {
 	db *sql.DB
 }
 
+// pragmas ride the DSN so fresh connections inherit them, WAL persists in
+// the file and busy_timeout covers external readers of it. Order is kept:
+// busy_timeout applies before journal_mode opens a write window.
+var pragmas = []string{
+	"busy_timeout(5000)",
+	"journal_mode(WAL)",
+	"synchronous(NORMAL)",
+}
+
 // Open opens or creates the database at path and applies pending migrations.
 func Open(path string) (*Store, error) {
-	// pragmas ride the DSN so fresh connections inherit them, WAL persists in
-	// the file and busy_timeout covers external readers of it
-	dsn := "file:" + path +
-		"?_pragma=busy_timeout(5000)" +
-		"&_pragma=journal_mode(WAL)" +
-		"&_pragma=synchronous(NORMAL)"
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", dsn(path))
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", path, err)
 	}
@@ -51,6 +56,25 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("migrate %s: %w", path, err)
 	}
 	return s, nil
+}
+
+// dsn builds the SQLite file URI that opens path with the connection
+// pragmas. Filesystem-special characters (?, #, %) escape into the URI so
+// any ajent home directory resolves back to the same file.
+func dsn(path string) string {
+	path = filepath.ToSlash(path)
+	q := url.Values{}
+	for _, p := range pragmas {
+		q.Add("_pragma", p)
+	}
+	u := url.URL{
+		Scheme: "file",
+		Path:   path,
+		// keeps a relative path's first segment out of the authority slot
+		OmitHost: !filepath.IsAbs(path),
+		RawQuery: q.Encode(),
+	}
+	return u.String()
 }
 
 // Close releases the database handle.
