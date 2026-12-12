@@ -24,6 +24,7 @@ export function useFocusTrap<T extends HTMLElement>(ref: RefObject<T | null>): v
       if (!overlayTopmost(panel) || ev.defaultPrevented) return
       // chords like Ctrl+Tab belong to the platform, never to a layer
       if (ev.ctrlKey || ev.metaKey || ev.altKey) return
+      if (ev.isComposing) return // an IME mid-composition keeps its keys
       if (ev.key === 'Tab') cycleFocus(panel, ev)
     }
 

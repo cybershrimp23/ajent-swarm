@@ -55,6 +55,7 @@ export function useOverlayDismiss<T extends HTMLElement>(
       // only the topmost layer answers, and never a press claimed elsewhere
       if (ev.key !== 'Escape' || ev.ctrlKey || ev.metaKey || ev.altKey) return
       if (ev.defaultPrevented || !overlayTopmost(el)) return
+      if (ev.isComposing) return // an IME mid-composition keeps its keys
       closeRef.current()
     }
     window.addEventListener('keydown', onKey)

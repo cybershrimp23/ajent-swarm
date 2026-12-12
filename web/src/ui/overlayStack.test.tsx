@@ -105,6 +105,15 @@ describe('overlayStack', () => {
     expect(close).not.toHaveBeenCalled()
   })
 
+  it('stands down for composing escape', () => {
+    // Escape rejects IME candidates mid-composition, it never closes the layer
+    const close = vi.fn()
+    render(<DismissLayer label="sheet" onClose={close} />)
+
+    fireEvent.keyDown(document.body, { key: 'Escape', isComposing: true })
+    expect(close).not.toHaveBeenCalled()
+  })
+
   it('restores focus to the opener when the layer closes', async () => {
     const user = userEvent.setup()
     function Harness(): ReactElement {

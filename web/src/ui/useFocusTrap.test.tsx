@@ -135,6 +135,29 @@ describe('useFocusTrap', () => {
     expect(panel()).toHaveFocus()
   })
 
+  it('leaves a composing tab to the IME', async () => {
+    const user = userEvent.setup()
+    render(
+      <TrapHarness>
+        <>
+          <input aria-label="Title" />
+          <button type="button">first</button>
+        </>
+      </TrapHarness>,
+    )
+
+    await user.click(opener())
+    screen.getByLabelText('Title').focus()
+
+    // a Tab picking an IME candidate never cycles focus mid-composition
+    fireEvent.keyDown(screen.getByLabelText('Title'), { key: 'Tab', isComposing: true })
+    expect(screen.getByLabelText('Title')).toHaveFocus()
+
+    // the committed press still cycles
+    fireEvent.keyDown(screen.getByLabelText('Title'), { key: 'Tab' })
+    expect(screen.getByRole('button', { name: 'first' })).toHaveFocus()
+  })
+
   it('leaves a tab claimed elsewhere alone', async () => {
     const user = userEvent.setup()
     // registered before the layer, so it answers ahead of the trap

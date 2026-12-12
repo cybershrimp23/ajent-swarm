@@ -205,6 +205,24 @@ describe('ModalShell', () => {
     expect(onKey).toHaveBeenCalledOnce()
   })
 
+  it('withholds composition keys from onKey', () => {
+    // a keydown that is part of IME candidate handling never reaches the
+    // dialog-content bindings, only committed input does
+    const onKey = vi.fn()
+    render(
+      <ModalShell label="Test dialog" onKey={onKey} onClose={() => {}}>
+        <input aria-label="Title" />
+      </ModalShell>,
+    )
+
+    fireEvent.keyDown(screen.getByLabelText('Title'), { key: '?', isComposing: true })
+    expect(onKey).not.toHaveBeenCalled()
+
+    // the committed press reaches the delegate
+    fireEvent.keyDown(screen.getByLabelText('Title'), { key: '?' })
+    expect(onKey).toHaveBeenCalledOnce()
+  })
+
   it('takes focus on open and restores it after close', async () => {
     const user = userEvent.setup()
     render(<Harness />)

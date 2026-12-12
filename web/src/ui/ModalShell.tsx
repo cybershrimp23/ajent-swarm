@@ -127,6 +127,7 @@ export function ModalShell({
       // chords like Ctrl+X belong to the platform, never to a layer
       // Shift stays free because keys like ? arrive shifted
       if (ev.ctrlKey || ev.metaKey || ev.altKey) return
+      if (ev.isComposing) return // an IME mid-composition keeps its keys
       if (ev.key === 'Escape' || ev.key === 'Tab') return
       keyRef.current?.(ev)
     }
