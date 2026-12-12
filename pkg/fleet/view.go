@@ -266,7 +266,9 @@ func (v *view) apply(ev ctl.Event) {
 		if err := ev.Decode(&d); err != nil || d.To == "" {
 			return
 		}
-		v.seat = ctl.SeatState{Held: true, Holder: d.To}
+		// ajent broadcasts every takeover to all controllers, so a frame naming
+		// swarm is our own claim's echo: the seat is ours again
+		v.seat = ctl.SeatState{Held: true, Holder: d.To, Yours: d.To == holderName}
 	}
 }
 

@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"os"
@@ -17,6 +18,7 @@ import (
 
 	fleettest "github.com/jentfoo/ajent-swarm/pkg/fleet/fleettest"
 	"github.com/jentfoo/ajent-swarm/pkg/testutil"
+	"github.com/jentfoo/ajent/pkg/client"
 	"github.com/jentfoo/ajent/pkg/ctl"
 	"github.com/jentfoo/ajent/pkg/llm"
 	"github.com/jentfoo/ajent/pkg/paths"
@@ -360,6 +362,45 @@ func TestManager(t *testing.T) {
 		var wire *ctl.Error
 		require.ErrorAs(t, err, &wire)
 		assert.Equal(t, ctl.CodeSeatHeld, wire.Code) // the UI renders the holder from this
+	})
+
+	t.Run("takeover_echo_keeps_seat_ours", func(t *testing.T) {
+		m, home := newTestFleet(t, nil)
+		f := fleettest.New(t, home, fleettest.Options{SessionID: "01SEATECHO00000000"})
+		f.WriteRegistry(t, os.Getpid(), time.Now())
+		waitForState(t, m, f.SessionID(), ChildOnline)
+
+		require.NoError(t, m.TakeControl(t.Context(), f.SessionID()))
+
+		// a human terminal force-takes the seat on its own connection: ajent
+		// broadcasts the loss to every controller and the listing follows it
+		conn, _, err := client.Dial(f.Path())
+		require.NoError(t, err)
+		t.Cleanup(conn.Close)
+		go conn.Serve(nil) // replies need a reader, per the client contract
+		hctx, hcancel := context.WithTimeout(t.Context(), time.Second)
+		defer hcancel()
+		_, err = conn.ClaimSeat(hctx, "human", true)
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			row, ok := rowFor(m.Sessions(), f.SessionID())
+			return ok && row.SeatHolder == "human" && !row.SeatOurs
+		}, 2*time.Second, testPoll)
+
+		// swarm takes it back: the reply marks ours, then ajent's broadcast of
+		// that very takeover lands in the mailbox and must not unclaim what the
+		// reply just claimed
+		require.NoError(t, m.TakeControl(t.Context(), f.SessionID()))
+		f.Broadcast(ctl.EventIdle, ctl.IdleData{Idle: true}) // marker behind the echo, same FIFO
+		require.Eventually(t, func() bool {
+			row, ok := rowFor(m.Sessions(), f.SessionID())
+			return ok && row.Idle
+		}, 2*time.Second, testPoll)
+
+		row, ok := rowFor(m.Sessions(), f.SessionID())
+		require.True(t, ok)
+		assert.Equal(t, holderName, row.SeatHolder)
+		assert.True(t, row.SeatOurs) // holds now, not at the next write or snapshot
 	})
 
 	t.Run("exit_ends_tracking_cleanly", func(t *testing.T) {

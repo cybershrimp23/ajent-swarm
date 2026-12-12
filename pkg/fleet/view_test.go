@@ -232,14 +232,31 @@ func TestView(t *testing.T) {
 	})
 
 	t.Run("seat_lost_records_holder", func(t *testing.T) {
-		v := emptyView()
-		v.seat = ctl.SeatState{Held: true, Holder: holderName, Yours: true}
-		v.apply(seqEvent(ctl.EventSeatLost, 11, ctl.SeatLostData{From: holderName, To: "human"}))
+		// ajent broadcasts every takeover to all controllers, so both recipient
+		// directions land here and Yours follows who takes over
+		cases := []struct {
+			name      string
+			from      string // holder before the takeover
+			to        string // announced new holder
+			wantYours bool   // whether swarm reads as holding after it
+		}{
+			{"human_displaced_by_swarm", "human", holderName, true},
+			{"swarm_displaced_by_human", holderName, "human", false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				v := emptyView()
+				v.seat = ctl.SeatState{Held: true, Holder: tc.from,
+					Yours: tc.from == holderName}
+				v.apply(seqEvent(ctl.EventSeatLost, 11,
+					ctl.SeatLostData{From: tc.from, To: tc.to}))
 
-		seat := v.snapshot().Seat
-		assert.True(t, seat.Held)
-		assert.Equal(t, "human", seat.Holder)
-		assert.False(t, seat.Yours) // displaced without probing, never re-forcing
+				seat := v.snapshot().Seat
+				assert.True(t, seat.Held)
+				assert.Equal(t, tc.to, seat.Holder)
+				assert.Equal(t, tc.wantYours, seat.Yours) // displaced without probing, never re-forcing
+			})
+		}
 	})
 
 	t.Run("turn_lifecycle_running_end", func(t *testing.T) {
