@@ -133,6 +133,25 @@ describe('SessionStore', () => {
     expect(unsubs.map((f) => (f as { sessionId: string }).sessionId)).toEqual(['c'])
   })
 
+  it('keeps a long-held view warm over stale sessions', async () => {
+    // one view stays mounted while other sessions cycle through the pool
+    const hold = store.acquire('held')
+    for (const id of ['a', 'b', 'c', 'd']) store.acquire(id)()
+    const ws = openSocket()
+    await vi.advanceTimersByTimeAsync(0)
+
+    // releasing counts as a use, so the stalest warm session ('a') evicts
+    // rather than the view that was just held open and closed
+    hold()
+    const unsubs = sentFrames(ws).filter((f) => (f as { type: string }).type === 'unsubscribe')
+    expect(unsubs.map((f) => (f as { sessionId: string }).sessionId)).toEqual(['a'])
+
+    // later navigation keeps evicting coldest-first, the held view survives
+    store.acquire('e')()
+    const rest = sentFrames(ws).filter((f) => (f as { type: string }).type === 'unsubscribe')
+    expect(rest.map((f) => (f as { sessionId: string }).sessionId)).toEqual(['a', 'b'])
+  })
+
   it('applies events to warm sessions and resnapshots after a turn ends', async () => {
     store.acquire('s1')
     const ws = openSocket()

@@ -3,10 +3,10 @@
 // watermark machine, resnapshots poll-only facts and heals branch changes.
 //
 // Views acquire and release sessions, a small LRU of recently viewed sessions
-// stays subscribed and warm after their last view unmounts, so switching in
-// the focus queue or re-tiling is instant and a resnapshot only happens on real
-// reconnects. Multiple views of one session share one store entry, one
-// subscription and one AppliedSessionState.
+// stays subscribed and warm after their last view unmounts and eviction takes
+// the stalest by last use, so switching back in the focus queue or re-tiling is
+// instant and a resnapshot only happens on real reconnects. Multiple views of
+// one session share one store entry, one subscription and one AppliedSessionState.
 //
 // The provider also tracks every live roster session: tracked entries keep
 // their subscription with no view mounted so attention frames still land for
@@ -61,8 +61,7 @@ export class SessionStore {
     // refresh stale poll-only facts on re-view; a never-initialized entry
     // skips the fetch, its init carries everything
     if (idle && entry.initTick > 0) void this.resnapshot(sessionId)
-    this.entries.delete(sessionId) // re-insert: most recently used first
-    this.entries.set(sessionId, entry)
+    this.touch(sessionId, entry)
     let released = false
     return () => {
       if (released) return
@@ -180,6 +179,9 @@ export class SessionStore {
     if (!entry) return
     entry.refs = Math.max(0, entry.refs - 1)
     if (entry.refs > 0) return
+    // entering the warm pool counts as a use too, so long-held views rank by
+    // release time rather than their acquisition-era slot
+    this.touch(sessionId, entry)
     // Keep recent sessions warm, evicting the coldest; tracked entries are pinned.
     const warm = [...this.entries].filter(([, e]) => e.refs === 0 && !e.pinned)
     const excess = Math.max(0, warm.length - maxWarm)
@@ -187,6 +189,13 @@ export class SessionStore {
       this.dropEntry(cold)
       this.entries.delete(id)
     }
+  }
+
+  // touch re-inserts an entry at MRU so the eviction scan sees last-use order,
+  // Map iteration runs coldest first
+  private touch(sessionId: string, entry: StoreEntry): void {
+    this.entries.delete(sessionId)
+    this.entries.set(sessionId, entry)
   }
 
   private dropEntry(entry: StoreEntry): void {
