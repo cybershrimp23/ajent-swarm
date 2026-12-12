@@ -149,6 +149,7 @@ type Manager struct {
 	mu              sync.Mutex
 	chainEditMu     sync.Mutex // serializes chain edits and cancels against pump stops
 	settingsWriteMu sync.Mutex // orders settings write-throughs so the cache never trails the store
+	titlesWriteMu   sync.Mutex // orders title write-throughs so a rename never trails an auto label
 	actors          map[actorKey]*sessionActor
 	subs            map[int64]*subscription
 	bySession       map[string]map[int64]*subscription

@@ -2,9 +2,11 @@ package fleet
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -48,12 +50,27 @@ func (s *titleMemStore) SessionTitles(context.Context) (map[string]string, error
 	return out, nil
 }
 
+// flakyTitleStore fails reads while armed, simulating the failed start seed
+// that leaves a manager cache cold over rows its store still holds.
+type flakyTitleStore struct {
+	TitleStore
+	fail atomic.Bool
+}
+
+func (s *flakyTitleStore) SessionTitles(ctx context.Context) (map[string]string, error) {
+	if s.fail.Load() {
+		return nil, errors.New("read forced to fail")
+	}
+	return s.TitleStore.SessionTitles(ctx)
+}
+
 // snapshot copies the store for direct assertions in tests.
 func (s *titleMemStore) snapshot() map[string]string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return maps.Clone(s.titles)
 }
+
 func TestTitles(t *testing.T) {
 	t.Run("manager_titles", func(t *testing.T) {
 		store := newTitleMemStore()
@@ -111,6 +128,56 @@ func TestTitles(t *testing.T) {
 		// oversized titles clip instead of poisoning rows
 		require.NoError(t, m.SetTitle(ctx, "01A", string(make([]rune, maxTitleRunes+10))))
 		assert.Len(t, store.snapshot()["01A"], maxTitleRunes)
+	})
+}
+
+func TestSetTitleIfUnset(t *testing.T) {
+	t.Parallel()
+
+	t.Run("writes_when_unset", func(t *testing.T) {
+		store := newTitleMemStore()
+		m := New(Options{Log: testLogger(), TitleStore: store})
+
+		wrote, err := m.setTitleIfUnset(t.Context(), "01A", "auto label")
+		require.NoError(t, err)
+		assert.True(t, wrote)
+		assert.Equal(t, "auto label", store.snapshot()["01A"])
+	})
+
+	t.Run("skips_renamed_session", func(t *testing.T) {
+		store := newTitleMemStore()
+		m := New(Options{Log: testLogger(), TitleStore: store})
+		require.NoError(t, m.SetTitle(t.Context(), "01A", "human rename"))
+
+		wrote, err := m.setTitleIfUnset(t.Context(), "01A", "auto label")
+		require.NoError(t, err)
+		assert.False(t, wrote)
+		assert.Equal(t, "human rename", store.snapshot()["01A"])
+	})
+
+	t.Run("skips_stored_title_cold_cache", func(t *testing.T) {
+		store := newTitleMemStore()
+		m := New(Options{Log: testLogger(), TitleStore: store})
+		// the row exists without ever reaching the manager cache, as after a
+		// failed start seed
+		require.NoError(t, store.SetSessionTitle(t.Context(), "01A", "human rename"))
+
+		wrote, err := m.setTitleIfUnset(t.Context(), "01A", "auto label")
+		require.NoError(t, err)
+		assert.False(t, wrote)
+		assert.Equal(t, "human rename", store.snapshot()["01A"])
+	})
+
+	t.Run("read_error_skips_write", func(t *testing.T) {
+		store := newTitleMemStore()
+		flaky := &flakyTitleStore{TitleStore: store}
+		flaky.fail.Store(true)
+		m := New(Options{Log: testLogger(), TitleStore: flaky})
+
+		wrote, err := m.setTitleIfUnset(t.Context(), "01A", "auto label")
+		require.Error(t, err)
+		assert.False(t, wrote)
+		assert.Empty(t, store.snapshot()) // unverifiable state must not write
 	})
 }
 

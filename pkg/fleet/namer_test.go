@@ -240,6 +240,61 @@ func TestNamer(t *testing.T) {
 		})
 	})
 
+	t.Run("rename_during_run_wins", func(t *testing.T) {
+		store := newTitleMemStore()
+		bin, started, done, release := gatedNamerBin(t)
+		m, home := newTestFleetWithTitlesAndBin(t, store, bin, nil)
+
+		f := fleettest.New(t, home, fleettest.Options{SessionID: "01RENAMERACE0000001"})
+		f.WriteTranscript(t, adoptedTranscript(true)...)
+		f.WriteRegistry(t, os.Getpid(), time.Now())
+		waitForState(t, m, f.SessionID(), ChildOnline)
+
+		// the user renames while the labeler sits mid-run: the multi-minute
+		// schedule-to-write window must not swallow it
+		require.Eventually(t, func() bool { return started() == 1 }, 2*time.Second, testPoll)
+		require.NoError(t, m.SetTitle(t.Context(), f.SessionID(), "human rename"))
+		release()
+
+		require.Eventually(t, func() bool { return done() == 1 }, 2*time.Second, testPoll)
+		require.Never(t, func() bool {
+			return store.snapshot()[f.SessionID()] == "Fix login flow"
+		}, 300*time.Millisecond, testPoll)
+		assert.Equal(t, "human rename", m.titleFor(f.SessionID()))
+
+		rows := m.Sessions()
+		require.Len(t, rows, 1)
+		assert.Equal(t, "human rename", rows[0].Title)
+	})
+
+	t.Run("store_checked_at_write", func(t *testing.T) {
+		id := "01STORECHECK00000001"
+		store := newTitleMemStore()
+		require.NoError(t, store.SetSessionTitle(t.Context(), id, "human rename"))
+		// the failed seed leaves the manager cache cold over a stored rename,
+		// so naming schedules and only the write-time store read can save it
+		flaky := &flakyTitleStore{TitleStore: store}
+		flaky.fail.Store(true)
+		bin, started, done, release := gatedNamerBin(t)
+		m, home := newTestFleetWithTitlesAndBin(t, flaky, bin, nil)
+
+		f := fleettest.New(t, home, fleettest.Options{SessionID: id})
+		f.WriteTranscript(t, adoptedTranscript(true)...)
+		f.WriteRegistry(t, os.Getpid(), time.Now())
+		waitForState(t, m, f.SessionID(), ChildOnline)
+
+		require.Eventually(t, func() bool { return started() == 1 }, 2*time.Second, testPoll)
+		flaky.fail.Store(false) // the write-time read must now see the row
+		release()
+
+		require.Eventually(t, func() bool { return done() == 1 }, 2*time.Second, testPoll)
+		require.Never(t, func() bool {
+			return store.snapshot()[id] == "Fix login flow"
+		}, 300*time.Millisecond, testPoll)
+		assert.Equal(t, "human rename", store.snapshot()[id])
+		assert.Empty(t, m.titleFor(id)) // the skip must not cache the dropped label
+	})
+
 	t.Run("scratch_transcript_removed", func(t *testing.T) {
 		testutil.IsolateHome(t)
 		scratch := t.TempDir()
@@ -333,13 +388,31 @@ func fakeNamerBin(t *testing.T) (string, func() int) {
 	path := filepath.Join(dir, "ajent-fake")
 	script := "#!/bin/sh\necho 'Fix login flow'\necho run >> " + marker + "\n"
 	require.NoError(t, os.WriteFile(path, []byte(script), 0o700))
-	return path, func() int {
-		b, err := os.ReadFile(marker)
-		if err != nil { // never ran
-			return 0
+	return path, func() int { return markerCount(marker) }
+}
+
+// gatedNamerBin answers like fakeNamerBin but holds each run until released,
+// so a test can land facts mid-run. started counts launches and done counts
+// the ones that ran to their answer.
+func gatedNamerBin(t *testing.T) (bin string, started, done func() int, release func()) {
+	t.Helper()
+	dir := t.TempDir()
+	startedMarker := filepath.Join(dir, "namer-started")
+	doneMarker := filepath.Join(dir, "namer-done")
+	gate := filepath.Join(dir, "namer-gate")
+	path := filepath.Join(dir, "ajent-fake")
+	script := "#!/bin/sh\n" +
+		"echo run >> " + startedMarker + "\n" +
+		"until [ -f " + gate + " ]; do sleep 0.01; done\n" +
+		"echo 'Fix login flow'\n" +
+		"echo run >> " + doneMarker + "\n"
+	require.NoError(t, os.WriteFile(path, []byte(script), 0o700))
+	return path,
+		func() int { return markerCount(startedMarker) },
+		func() int { return markerCount(doneMarker) },
+		func() {
+			require.NoError(t, os.WriteFile(gate, []byte("go\n"), 0o600))
 		}
-		return bytes.Count(b, []byte{'\n'})
-	}
 }
 
 // envRecordingNamerBin answers like fakeNamerBin and records the environment
@@ -384,16 +457,19 @@ func slowModelNamerBin(t *testing.T) (string, func() int, func() int) {
 		"echo 'Fix login flow'\n" +
 		"echo run >> " + fastMarker + "\n"
 	require.NoError(t, os.WriteFile(path, []byte(script), 0o700))
-	counter := func(marker string) func() int {
-		return func() int {
-			b, err := os.ReadFile(marker)
-			if err != nil { // never ran
-				return 0
-			}
-			return bytes.Count(b, []byte{'\n'})
-		}
+	return path,
+		func() int { return markerCount(slowMarker) },
+		func() int { return markerCount(fastMarker) }
+}
+
+// markerCount counts the lines appended to a namer run marker file, zero
+// before it exists.
+func markerCount(path string) int {
+	b, err := os.ReadFile(path)
+	if err != nil { // never ran
+		return 0
 	}
-	return path, counter(slowMarker), counter(fastMarker)
+	return bytes.Count(b, []byte{'\n'})
 }
 
 func adoptedTranscript(prompt bool) []fleettest.Entry {

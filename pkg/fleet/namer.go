@@ -16,8 +16,8 @@ import (
 // Session auto-titling: the first typed prompt triggers one tiny ajent run
 // whose label lands in swarm's own title store, keyed by session id, so ajent
 // session names and resume targets stay untouched. Every tracked session
-// names this way, terminal-started ones included, but an existing stored
-// title wins. Titling is best effort and never retried.
+// names this way, terminal-started ones included, but a rename always beats
+// the labeler. Titling is best effort and never retried.
 const (
 	namerPromptMax = 2000 // runes of the start prompt shown to the namer
 
@@ -45,10 +45,10 @@ func (m *Manager) maybeNameSession(a *sessionActor) {
 
 // maybeNameSessionFrom titles from an explicit start prompt, the path a queued
 // first prompt takes before its run starts. One attempt per session: an
-// existing stored title wins and a rename is never overwritten. A one-shot is
-// never titled.
+// existing stored title wins and a rename is never overwritten, even one
+// landing while the labeler runs. A one-shot is never titled.
 func (m *Manager) maybeNameSessionFrom(a *sessionActor, prompt string) {
-	if m.bin == "" || m.noNaming || prompt == "" || a.oneshot.Load() {
+	if m.bin == "" || m.noNaming || m.titleStore == nil || prompt == "" || a.oneshot.Load() {
 		return
 	}
 	m.mu.Lock()
@@ -72,16 +72,21 @@ func (m *Manager) maybeNameSessionFrom(a *sessionActor, prompt string) {
 }
 
 // autoName runs the labeler and stores its answer as the session's display
-// title. The session's control connection is never touched: ajent names stay
-// clean for resume. The run rides the manager context, so a stopping manager
-// cancels it instead of waiting out its budget.
+// title, unless one was set while it ran. The session's control connection is
+// never touched: ajent names stay clean for resume. The run rides the manager
+// context, so a stopping manager cancels it instead of waiting out its budget.
 func (m *Manager) autoName(sessionID, startPrompt string) error {
 	title, err := m.sessionTitleFor(m.ctx, startPrompt)
 	if err != nil {
 		return err
 	}
-	if err := m.SetTitle(m.ctx, sessionID, clipRunes(title, maxTitleLabelRunes)); err != nil {
+	wrote, err := m.setTitleIfUnset(m.ctx, sessionID, clipRunes(title, maxTitleLabelRunes))
+	if err != nil {
 		return fmt.Errorf("title not stored: %w", err)
+	}
+	if !wrote {
+		m.log.Debug("session titled meanwhile; label dropped", "session", sessionID)
+		return nil
 	}
 	m.log.Info("session titled from its first prompt", "session", sessionID, "title", title)
 	return nil
