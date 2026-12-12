@@ -1,4 +1,4 @@
-import { createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -51,6 +51,34 @@ function Harness({
 }
 
 const workspace: PromptSource = { kind: 'workspace', workspace: '/repo' }
+
+// deferredFiles holds every /files reply until the test releases it, so a late
+// completion can land after the search closed regardless of timers; recall
+// lookups answer at once so Ctrl+R opens normally.
+function deferredFiles() {
+  const pending = new Map<string, (res: Response) => void>()
+  let calls = 0
+  const fetchSpy = vi.fn((url: string | URL) => {
+    const parsed = new URL(String(url), 'http://localhost')
+    if (!parsed.pathname.endsWith('/files')) return Promise.resolve(Response.json({ items: [] }))
+    calls++
+    return new Promise<Response>((resolve) => {
+      pending.set(parsed.searchParams.get('query') ?? '', resolve)
+    })
+  })
+  return {
+    fetchSpy,
+    fired: (query: string) => pending.has(query),
+    calls: () => calls,
+    reply: (query: string, items: Suggestion[]) => pending.get(query)!(Response.json({ items })),
+  }
+}
+
+// flushReply drains a resolved reply's promise chain inside act, so the late
+// rows reach the component's state before the next assertion.
+function flushReply() {
+  return act(async () => {})
+}
 
 describe('PromptEditor', () => {
   afterEach(() => {
@@ -181,5 +209,94 @@ describe('PromptEditor', () => {
 
     expect(screen.queryByLabelText('Prompt history search')).toBeNull()
     expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
+  it('search_close_hides_late_reply', async () => {
+    const user = userEvent.setup()
+    const files = deferredFiles()
+    vi.stubGlobal('fetch', files.fetchSpy)
+    render(<Harness source={workspace} />)
+
+    const area = screen.getByRole('textbox', { name: 'Prompt' })
+    await user.type(area, 'see @ma')
+    // the lookup is still on the wire when Ctrl+R opens with no menu visible
+    await waitFor(() => expect(files.fired('ma')).toBe(true))
+    await user.keyboard('{Control>}r{/Control}')
+    expect(await screen.findByLabelText('Prompt history search')).toBeInTheDocument()
+    await user.keyboard('{Escape}') // nothing matched, closes without an accept
+
+    files.reply('ma', [{ path: 'src/main.go' }])
+    await flushReply()
+    // the late reply never reopens a menu over the untouched draft
+    expect(screen.queryByRole('listbox', { name: 'Path suggestions' })).not.toBeInTheDocument()
+
+    // and completion still answers the next edit normally
+    const before = files.calls()
+    await user.type(area, 'c')
+    await waitFor(() => expect(files.calls()).toBeGreaterThan(before))
+    files.reply('mac', [{ path: 'src/main.go' }])
+    expect(await screen.findByRole('listbox', { name: 'Path suggestions' })).toBeInTheDocument()
+  })
+
+  it('landing_under_search_stays_hidden', async () => {
+    const user = userEvent.setup()
+    const files = deferredFiles()
+    vi.stubGlobal('fetch', files.fetchSpy)
+    render(<Harness source={workspace} />)
+
+    const area = screen.getByRole('textbox', { name: 'Prompt' })
+    await user.type(area, 'see @ma')
+    await waitFor(() => expect(files.fired('ma')).toBe(true))
+    await user.keyboard('{Control>}r{/Control}')
+    expect(await screen.findByLabelText('Prompt history search')).toBeInTheDocument()
+
+    files.reply('ma', [{ path: 'src/main.go' }])
+    await flushReply()
+    // the rows landed under the open search; closing it must not resurrect them
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('listbox', { name: 'Path suggestions' })).not.toBeInTheDocument()
+
+    // an explicit re-complete summons the menu again
+    const before = files.calls()
+    await user.tab()
+    await waitFor(() => expect(files.calls()).toBeGreaterThan(before))
+    files.reply('ma', [{ path: 'src/main.go' }])
+    expect(await screen.findByRole('listbox', { name: 'Path suggestions' })).toBeInTheDocument()
+  })
+
+  it('open_menu_close_search_stays_hidden', async () => {
+    const user = userEvent.setup()
+    vi.stubGlobal('fetch', fetchFor({ ma: [{ path: 'src/main.go' }] }))
+    render(<Harness source={workspace} />)
+
+    const area = screen.getByRole('textbox', { name: 'Prompt' })
+    await user.type(area, 'see @ma')
+    expect(await screen.findByRole('listbox', { name: 'Path suggestions' })).toBeInTheDocument()
+    // the search claims the field; closing it without an accept keeps the
+    // visible menu hidden too
+    await user.keyboard('{Control>}r{/Control}')
+    expect(await screen.findByLabelText('Prompt history search')).toBeInTheDocument()
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('listbox', { name: 'Path suggestions' })).not.toBeInTheDocument()
+  })
+
+  it('dismissal_survives_token_move', async () => {
+    const user = userEvent.setup()
+    vi.stubGlobal('fetch', fetchFor({ ma: [{ path: 'src/main.go' }] }))
+    render(<Harness source={workspace} />)
+
+    const area = screen.getByRole('textbox', { name: 'Prompt' })
+    await user.type(area, 'look at @ma')
+    expect(await screen.findByRole('listbox', { name: 'Path suggestions' })).toBeInTheDocument()
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('listbox', { name: 'Path suggestions' })).not.toBeInTheDocument()
+
+    // the same query at a new position stays hidden until the query changes,
+    // the way an in-flight reply for it would
+    fireEvent.change(area, { target: { value: '@ma' } })
+    expect(screen.queryByRole('listbox', { name: 'Path suggestions' })).not.toBeInTheDocument()
+
+    await user.tab()
+    expect(await screen.findByRole('listbox', { name: 'Path suggestions' })).toBeInTheDocument()
   })
 })

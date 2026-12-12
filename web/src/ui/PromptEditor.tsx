@@ -251,16 +251,19 @@ export function PromptEditor({
   // Keys carry the menu's identity, so the @-menu and the command menu share
   // the one machine without colliding.
   const [pick, setPick] = useState({ key: '', index: 0, moved: false })
-  const [dismissed, setDismissed] = useState<string | null>(null) // Escape hides one query
+  // dismissed names one hidden menu identity, good until its query changes
+  const [dismissed, setDismissed] = useState<string | null>(null)
   // forcedQuery names the @ lookup Tab demanded now: a Tab with no live menu
   // re-completes at once (ajent's Esc-dismissed menu comes back), skipping the
   // typing debounce instead of waiting it out.
   const [forcedQuery, setForcedQuery] = useState<string | null>(null)
   const token = atTokenBefore(value, caret)
   const query = token?.query
-  const itemKey = token !== null ? `${sourceKey}\u0000${query}` : ''
+  // itemKey is the @ menu's one identity: files replies are tagged with it and
+  // dismissal stores it, so Escape or an opened search hides a reply still in
+  // flight for that query, not only rows already rendered
+  const itemKey = token !== null ? atMenuKey(sourceKey, token.query) : ''
   const items = suggestions !== null && suggestions.key === itemKey ? suggestions.items : []
-  const tokenKey = token !== null ? `at:${sourceKey}:${token.start}:${query}` : ''
   // slash-command completion rides the same key rules over a table held as
   // data (commands.ts): the menu opens the moment a line-initial `/` starts
   // the draft, narrows per keystroke, and never blocks a hand-typed line.
@@ -270,7 +273,7 @@ export function PromptEditor({
   // the completion menus and the history search never show together: the
   // search claims the field's keys until it closes, so a late files reply
   // cannot reopen a menu underneath it
-  const atOpen = search === null && token !== null && items.length > 0 && tokenKey !== dismissed
+  const atOpen = search === null && token !== null && items.length > 0 && itemKey !== dismissed
   const commandOpen =
     search === null && slash !== null && commands.length > 0 && slashKey !== dismissed
 
@@ -297,7 +300,7 @@ export function PromptEditor({
     const timer = setTimeout(
       () => {
         fetchFiles(sessionId, workspace, query, controller.signal)
-          .then((rows) => setSuggestions({ key: `${sourceKey}\u0000${query}`, items: rows }))
+          .then((rows) => setSuggestions({ key: atMenuKey(sourceKey, query), items: rows }))
           .catch(() => {}) // a failed lookup just leaves the menu quiet
       },
       query === forcedQuery ? 0 : 120,
@@ -367,7 +370,7 @@ export function PromptEditor({
   // whitespace an @ token needs before it, and an @ at line start leaves no
   // leading `/`. The key rules below run off these three values, so the two
   // menus can never drift apart.
-  const menuKey = atOpen ? tokenKey : commandOpen ? slashKey : ''
+  const menuKey = atOpen ? itemKey : commandOpen ? slashKey : ''
   const menuCount = atOpen ? items.length : commandOpen ? commands.length : 0
 
   // accept replaces the token with the highlighted suggestion: directories
@@ -407,13 +410,14 @@ export function PromptEditor({
   const highlight = menuKey !== '' && pick.key === menuKey ? pick.index : 0
   const moved = menuKey !== '' && pick.key === menuKey && pick.moved
 
-  // openSearchOverlay arms the blank Ctrl+R surface, dismissing the open
-  // completion menu for its query so it cannot reappear when the search closes
-  // without an accept: the overlays never share the field's keys.
+  // openSearchOverlay arms the blank Ctrl+R surface and dismisses every menu a
+  // pending completion could resurrect when the search closes without an
+  // accept: the @ lookup's key covers a reply still in flight even with no
+  // menu rendered yet, menuKey keeps an open slash menu hidden.
   const openSearchOverlay = () => {
     setSuggestions(null)
     setPick({ key: '', index: 0, moved: false })
-    setDismissed(menuKey)
+    setDismissed(itemKey || menuKey)
     setRawSearch(openSearch(recallItems))
     if (hasRecallProp) recall.refresh()
     else setRecallNonce((n) => n + 1)
@@ -769,7 +773,7 @@ export function PromptEditor({
           matchWidth
           restoreFocus={false}
           className={popoverClassName}
-          onClose={() => setDismissed(tokenKey)}
+          onClose={() => setDismissed(itemKey)}
         >
           <ul className="at-menu" role="listbox" aria-label="Path suggestions">
             {/* one activation path per row: the prevented pointerdown keeps
@@ -785,7 +789,7 @@ export function PromptEditor({
                   className={i === highlight ? 'active' : ''}
                   onPointerDown={(ev) => ev.preventDefault()}
                   onClick={() => accept(item)}
-                  onMouseEnter={() => setPick({ key: tokenKey, index: i, moved: true })}
+                  onMouseEnter={() => setPick({ key: itemKey, index: i, moved: true })}
                 >
                   {item.path}
                 </button>
@@ -882,6 +886,11 @@ export function PromptEditor({
 // field, the way a shell reverse search lands its match on the line.
 function replaceAccept(text: string): string {
   return text
+}
+
+// atMenuKey names one @ completion menu identity: the source plus token text.
+function atMenuKey(source: string, query: string): string {
+  return `${source}\u0000${query}`
 }
 
 // fetchFiles answers one @-completion lookup against the source: a live
