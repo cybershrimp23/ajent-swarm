@@ -389,8 +389,9 @@ export function rankAttention(items: readonly AttentionItem[]): {
 // below the session it waits behind, when that parent shares the queue;
 // chains run deep, so a child anchors below its parent after the parent
 // itself anchored. Every other row keeps its ranked order, and a chain whose
-// parent sits in another queue stays put.
-export function anchorChained<T extends { sessionId: string; chainedOn?: string }>(
+// parent sits in another queue stays put. Keyed by instance so twin rows
+// never collapse.
+export function anchorChained<T extends { sessionId: string; pid?: number; chainedOn?: string }>(
   rows: readonly T[],
 ): T[] {
   const present = new Set(rows.map((row) => row.sessionId))
@@ -408,8 +409,9 @@ export function anchorChained<T extends { sessionId: string; chainedOn?: string 
   const out: T[] = []
   const emitted = new Set<string>()
   const emit = (row: T) => {
-    if (emitted.has(row.sessionId)) return
-    emitted.add(row.sessionId)
+    const key = instanceKey(row.sessionId, row.pid)
+    if (emitted.has(key)) return
+    emitted.add(key)
     out.push(row)
     for (const kid of children.get(row.sessionId) ?? []) emit(kid)
   }

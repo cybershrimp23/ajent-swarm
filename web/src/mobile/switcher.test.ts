@@ -347,6 +347,34 @@ describe('buildSwitcherRows', () => {
     expect(working.rows.map((r) => r.sessionId)).toEqual(['orphan', 'other', 'parent', 'child'])
   })
 
+  it('keeps twin instances of a chained child in Working', () => {
+    // the same session resumed while running leaves two live instances; the
+    // digest folds chain facts onto both, so both anchor below the parent
+    const chained = (sessionId: string, pid: number): AttentionItem => ({
+      ...item('awaiting'),
+      sessionId,
+      pid,
+      chainedOn: '01-parent',
+      chainedOnId: 'chn_1',
+    })
+    const attentionItems = [
+      { ...item('working'), sessionId: '01-parent', running: true },
+      chained('zz-child', 11),
+      chained('zz-child', 12),
+    ]
+    const rows = buildSwitcherRows(
+      attentionItems.map((i) => session({ sessionId: i.sessionId, pid: i.pid })),
+      labelFor,
+      attentionItems,
+    )
+    const working = groupSwitcherRows(rows).find((g) => g.section === 'working')!
+    expect(working.rows.map((r) => [r.sessionId, r.pid])).toEqual([
+      ['01-parent', 1],
+      ['zz-child', 11],
+      ['zz-child', 12],
+    ])
+  })
+
   it('pins lead the list in pin order', () => {
     const attentionItems = [
       { ...item('needs-input'), sessionId: 'a-dialog', since: 10 },

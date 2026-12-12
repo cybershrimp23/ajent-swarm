@@ -197,6 +197,36 @@ describe('attention ranking', () => {
     vi.useRealTimers()
   })
 
+  it('keeps twin instances of a resumed chained child', () => {
+    // the parent runs while its chained child was resumed, so one digest
+    // carries two live instances of the child: both wait behind the same
+    // parent and both must survive the Working pass
+    const working = (sessionId: string, pid: number) =>
+      deriveItem(
+        row({
+          sessionId,
+          pid,
+          running: true,
+          idle: false,
+          kind: 'working',
+          chainedOn: '00-parent',
+          chainedOnId: 'chn_1',
+        }),
+      )
+    const ranked = rankAttention([
+      deriveItem(
+        row({ sessionId: '00-parent', pid: 10, running: true, idle: false, kind: 'working' }),
+      ),
+      working('zz-child', 11),
+      working('zz-child', 12),
+    ])
+    expect(ranked.working.map((i) => [i.sessionId, i.pid])).toEqual([
+      ['00-parent', 10],
+      ['zz-child', 11],
+      ['zz-child', 12],
+    ])
+  })
+
   it('sinks parked sessions below live workers in park order', () => {
     const worker = (sessionId: string) =>
       deriveItem(row({ sessionId, running: true, idle: false, kind: 'working', reason: 'busy' }))
@@ -239,6 +269,39 @@ describe('attention ranking', () => {
       { sessionId: 'free' },
     ])
     expect(mixed.map((r) => r.sessionId)).toEqual(['child', 'free'])
+  })
+
+  it('keeps twin instances of chained and free rows', () => {
+    // a chained child resumed while running yields two live instances; chain
+    // facts fold onto both, so both anchor below the shared parent and both
+    // survive. Free twins never collapse either.
+    const anchored = anchorChained([
+      { sessionId: 'parent' },
+      { sessionId: 'child', pid: 11, chainedOn: 'parent' },
+      { sessionId: 'child', pid: 12, chainedOn: 'parent' },
+      { sessionId: 'twin' },
+      { sessionId: 'twin', pid: 2 },
+    ])
+    expect(anchored.map((r) => [r.sessionId, r.pid])).toEqual([
+      ['parent', undefined],
+      ['child', 11],
+      ['child', 12],
+      ['twin', undefined],
+      ['twin', 2],
+    ])
+
+    // a child anchors below the first instance of its parent, and every twin
+    // of that parent still survives
+    const twinParent = anchorChained([
+      { sessionId: 'p', pid: 1 },
+      { sessionId: 'c', chainedOn: 'p' },
+      { sessionId: 'p', pid: 2 },
+    ])
+    expect(twinParent.map((r) => [r.sessionId, r.pid])).toEqual([
+      ['p', 1],
+      ['c', undefined],
+      ['p', 2],
+    ])
   })
 
   it('clusters group members after the chain anchoring in every queue', () => {
