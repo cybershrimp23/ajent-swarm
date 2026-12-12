@@ -39,6 +39,11 @@ type SettingsStore interface {
 // loads on its own, so one failed read leaves the others at their stored
 // values. Failures log once and leave that key at its default.
 func (m *Manager) loadSettings(ctx context.Context) {
+	// under the write-through lock: a setter racing Start must not strand an
+	// older value in the cache after this seed lands
+	m.settingsWriteMu.Lock()
+	defer m.settingsWriteMu.Unlock()
+
 	wctx, cancel := context.WithTimeout(ctx, storeWriteWait)
 	defer cancel()
 
@@ -93,6 +98,11 @@ func (m *Manager) SetTitleModel(ctx context.Context, model string) error {
 	}
 
 	model = strings.TrimSpace(model)
+	// the write-through is serialized end to end: two setters may queue here,
+	// but neither can update the cache before its own store row landed
+	m.settingsWriteMu.Lock()
+	defer m.settingsWriteMu.Unlock()
+
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeWriteWait)
 	defer cancel()
 	if err := m.settingStore.SetSetting(wctx, SettingKeyTitleModel, model); err != nil {
@@ -123,6 +133,10 @@ func (m *Manager) SetAutoGroupLaunches(ctx context.Context, on bool) error {
 	if !on {
 		value = "0"
 	}
+	// serialized like SetTitleModel: the store row lands before the cache moves
+	m.settingsWriteMu.Lock()
+	defer m.settingsWriteMu.Unlock()
+
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeWriteWait)
 	defer cancel()
 	if err := m.settingStore.SetSetting(wctx, SettingKeyAutoGroup, value); err != nil {
@@ -132,7 +146,7 @@ func (m *Manager) SetAutoGroupLaunches(ctx context.Context, on bool) error {
 	m.autoGroup = on
 	if on {
 		clear(m.autoGroupPaused)
-		m.persistAutoGroupPausedLocked()
+		m.persistAutoGroupPausedLocked(context.WithoutCancel(ctx))
 	}
 	m.mu.Unlock()
 	return nil
@@ -152,7 +166,7 @@ func (m *Manager) ResumeAutoGroup(sessionID, workspace string) *LaunchGroup {
 	m.mu.Lock()
 	if _, paused := m.autoGroupPaused[workspace]; paused {
 		delete(m.autoGroupPaused, workspace)
-		m.persistAutoGroupPausedLocked()
+		m.persistAutoGroupPausedLocked(m.storeCtx)
 	}
 	m.mu.Unlock()
 
@@ -163,8 +177,12 @@ func (m *Manager) ResumeAutoGroup(sessionID, workspace string) *LaunchGroup {
 }
 
 // persistAutoGroupPausedLocked writes the paused directory set as a JSON
-// array of cleaned paths, best effort. mu must be held.
-func (m *Manager) persistAutoGroupPausedLocked() {
+// array of cleaned paths, best effort. The write runs under mu, so it stays
+// bounded like every settings write: a wedged store stalls callers for one
+// storeWriteWait, never indefinitely. ctx is normally m.storeCtx, since the
+// in-memory change already applied and must persist regardless of its caller.
+// mu must be held.
+func (m *Manager) persistAutoGroupPausedLocked(ctx context.Context) {
 	if m.settingStore == nil {
 		return
 	}
@@ -177,7 +195,9 @@ func (m *Manager) persistAutoGroupPausedLocked() {
 		m.log.Warn("encoding paused directories failed", "err", err)
 		return
 	}
-	if err := m.settingStore.SetSetting(m.storeCtx, SettingKeyAutoGroupPaused, string(raw)); err != nil {
+	wctx, cancel := context.WithTimeout(ctx, storeWriteWait)
+	defer cancel()
+	if err := m.settingStore.SetSetting(wctx, SettingKeyAutoGroupPaused, string(raw)); err != nil {
 		m.log.Warn("writing paused directories failed", "err", err)
 	}
 }

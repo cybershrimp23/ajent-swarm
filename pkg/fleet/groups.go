@@ -492,11 +492,8 @@ func (m *Manager) pauseAutoGroupLocked(run *groupRun, live map[string]bool) stri
 	if shared == "" {
 		return ""
 	}
-	if m.autoGroupPaused == nil {
-		m.autoGroupPaused = make(map[string]struct{})
-	}
 	m.autoGroupPaused[shared] = struct{}{}
-	m.persistAutoGroupPausedLocked()
+	m.persistAutoGroupPausedLocked(m.storeCtx)
 	return shared
 }
 
@@ -521,7 +518,7 @@ func (m *Manager) resumeAutoGroupLocked(sessionIDs ...string) {
 		}
 	}
 	if changed {
-		m.persistAutoGroupPausedLocked()
+		m.persistAutoGroupPausedLocked(m.storeCtx)
 	}
 }
 
