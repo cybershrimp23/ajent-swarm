@@ -76,7 +76,8 @@ func readOptionalRequest(w http.ResponseWriter, r *http.Request, dst any) bool {
 }
 
 // decodeBody shares the strict decoding both request readers apply, require
-// decides whether a missing body is an error.
+// decides whether a missing body is an error. Anything past the first JSON
+// value is rejected with the same class as unknown fields.
 func decodeBody(w http.ResponseWriter, r *http.Request, dst any, require bool) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	dec := json.NewDecoder(r.Body)
@@ -89,10 +90,14 @@ func decodeBody(w http.ResponseWriter, r *http.Request, dst any, require bool) b
 		case errors.Is(err, io.EOF) && !require:
 			return true // an empty body leaves dst at its zero value
 		case errors.Is(err, io.EOF):
-			writeError(w, http.StatusBadRequest, "invalid_request", "expected a JSON body")
+			writeError(w, http.StatusBadRequest, codeInvalidRequest, "expected a JSON body")
 		default:
-			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			writeError(w, http.StatusBadRequest, codeInvalidRequest, err.Error())
 		}
+		return false
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, codeInvalidRequest, "unexpected data after the JSON body")
 		return false
 	}
 	return true

@@ -46,17 +46,21 @@ func (s *apiServer) handleTokenCreate(w http.ResponseWriter, r *http.Request) {
 	if !readRequest(w, r, &req) {
 		return
 	}
-
-	secret, err := s.auth.CreateToken(r.Context(), req.Name)
-	if errors.Is(err, auth.ErrTokenNameTaken) {
-		writeError(w, http.StatusConflict, "name_taken", "")
-		return
-	} else if err != nil {
-		// token-name validation failures surface here as request problems
+	if err := auth.ValidateTokenName(req.Name); err != nil {
 		writeError(w, http.StatusBadRequest, codeInvalidRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]string{"name": req.Name, "token": secret})
+
+	secret, err := s.auth.CreateToken(r.Context(), req.Name)
+	switch {
+	case errors.Is(err, auth.ErrTokenNameTaken):
+		writeError(w, http.StatusConflict, "name_taken", "")
+	case err != nil:
+		// store and secret failures are server faults, internals stay out of the reply
+		writeError(w, http.StatusInternalServerError, codeInternalError, "create failed")
+	default:
+		writeJSON(w, http.StatusCreated, map[string]string{"name": req.Name, "token": secret})
+	}
 }
 
 // handleTokenDelete revokes one token by name.

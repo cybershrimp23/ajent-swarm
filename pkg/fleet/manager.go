@@ -705,7 +705,7 @@ func (m *Manager) Entries(ctx context.Context, sessionID, before string, limit i
 		return msgEntries{before: before, limit: limit, reply: reply}
 	})
 	if err != nil { // a shutdown or timeout serves an empty page
-		return nil, "", nil
+		return []ctl.Entry{}, "", nil
 	}
 	return page.entries, page.cursor, nil
 }

@@ -21,6 +21,12 @@ describe('describeError', () => {
     ],
     ['session_not_found', '', 'This session is no longer running.'],
     ['job_not_found', '', 'This job no longer exists.'],
+    ['group_not_found', '', 'This group no longer exists.'],
+    [
+      'too_many_groups',
+      'too many groups',
+      'Too many groups. Dissolve one before creating another.',
+    ],
     ['body_too_large', 'http: request body too large', 'The request is too large.'],
   ])('humanizes %s without its detail', (code, detail, want) => {
     expect(describeError(new ApiError(400, code, detail), 'Fallback.')).toBe(want)
@@ -28,6 +34,11 @@ describe('describeError', () => {
 
   it.each([
     ['invalid_request', 'limit must be a positive integer', 'limit must be a positive integer'],
+    [
+      'group_invalid',
+      'invalid group: a session cannot group with itself',
+      'invalid group: a session cannot group with itself',
+    ],
     ['internal_error', 'writing the setting failed', 'writing the setting failed'],
     ['unavailable', 'session is shutting down', 'session is shutting down'],
     ['not-found', 'no such interaction 3', 'no such interaction 3'],

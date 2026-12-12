@@ -47,6 +47,17 @@ func TestFleetHandlers(t *testing.T) {
 		assert.Empty(t, older.Cursor)
 	})
 
+	t.Run("empty_page_encodes_an_empty_array", func(t *testing.T) {
+		// list replies never encode null, even when nothing matched the cursor
+		code, page := callJSON[struct {
+			Entries json.RawMessage `json:"entries"`
+			Cursor  string          `json:"cursor"`
+		}](t, client, server.URL,
+			http.MethodGet, "/api/sessions/"+f.SessionID()+"/entries?before=01UNKNOWN00000000", nil)
+		require.Equal(t, http.StatusOK, code)
+		assert.JSONEq(t, `[]`, string(page.Entries))
+	})
+
 	t.Run("unknown_session_is_a_404", func(t *testing.T) {
 		code, _ := callJSON[struct{}](t, client, server.URL,
 			http.MethodGet, "/api/sessions/01NOBODY00000000/entries", nil)

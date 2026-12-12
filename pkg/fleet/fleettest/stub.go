@@ -77,10 +77,14 @@ type Stub struct {
 	requests     []RecordedRequest
 }
 
-// New binds a stub's socket under home and starts accepting. Callers still
-// write the registry record when they want discovery to see it.
+// New binds a stub's socket under home and starts accepting. Home must be an
+// absolute path, since ajent resolves anything else against the process cwd.
+// Callers still write the registry record when they want discovery to see it.
 func New(t *testing.T, home string, opts Options) *Stub {
 	t.Helper()
+	if !filepath.IsAbs(home) {
+		t.Fatalf("stub needs an absolute AJENT_HOME (isolate it first), got %q", home)
+	}
 	if opts.SessionID == "" {
 		opts.SessionID = "01STUBSESSION00000000"
 	}

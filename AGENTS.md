@@ -146,9 +146,9 @@ and `shell/` (chrome) above.
   editing keys cannot drift between them.
 - The 48rem mobile breakpoint is duplicated in `styles/theme.css`, change both together.
 - Session surfaces key the inner component on `sessionId` so a swap remounts. Composer drafts
-  persist per session in localStorage under versioned keys (`swarm.workspace.v1`) and clear
-  only when a submit is accepted. Oversize drafts stay memory-only, corrupt storage degrades
-  to defaults rather than throwing.
+  persist per session in localStorage under `swarm.drafts.v1` (the workspace layout store keeps
+  its own `swarm.workspace.v1`) and clear only when a submit is accepted. Oversize drafts stay
+  memory-only, corrupt storage degrades to defaults rather than throwing.
   The pre-paint theme script in `index.html` is pinned by a test to SwarmProvider's logic.
 - Model output renders through the sanitizer with raw HTML disabled. Hard requirement, the
   content is untrusted.

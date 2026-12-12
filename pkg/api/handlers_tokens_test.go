@@ -1,12 +1,18 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/jentfoo/ajent-swarm/pkg/auth"
+	"github.com/jentfoo/ajent-swarm/pkg/store"
 )
 
 func TestTokenHandlers(t *testing.T) {
@@ -53,6 +59,31 @@ func TestTokenHandlers(t *testing.T) {
 		code, _ := callJSON[struct{}](t, client, base,
 			http.MethodPost, "/api/tokens", map[string]string{"name": "has space"})
 		assert.Equal(t, http.StatusBadRequest, code)
+	})
+
+	t.Run("server_fault_maps_to_500", func(t *testing.T) {
+		// a store the test closes forces CreateToken down its failure path,
+		// answering 400 would blame the client for a swarm-side fault
+		st, err := store.Open(filepath.Join(t.TempDir(), store.FileName))
+		require.NoError(t, err)
+		svc, err := auth.NewService(st)
+		require.NoError(t, err)
+		require.NoError(t, st.Close())
+
+		srv := &apiServer{auth: svc}
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/tokens",
+			strings.NewReader(`{"name":"ci"}`))
+		rec := httptest.NewRecorder()
+		srv.handleTokenCreate(rec, req)
+
+		require.Equal(t, http.StatusInternalServerError, rec.Code)
+		var body struct {
+			Error   string `json:"error"`
+			Message string `json:"message"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		assert.Equal(t, codeInternalError, body.Error)
+		assert.NotContains(t, body.Message, "sql:") // internals stay out of the reply
 	})
 
 	t.Run("delete_revokes", func(t *testing.T) {

@@ -447,6 +447,25 @@ func TestManager(t *testing.T) {
 		assert.Len(t, page, 2) // backfill plus overlapping live appends dedupe by id
 	})
 
+	t.Run("shutdown_actor_serves_empty_page", func(t *testing.T) {
+		// a stopped actor stays routable until the manager clears its map and
+		// that window must read as an empty page, never a nil slice over HTTP
+		m := New(Options{Log: testLogger()})
+		done := make(chan struct{})
+		close(done)
+		a := &sessionActor{done: done}
+		a.key.sessionID = "01SHUTDOWN00000000"
+		a.status.Store(&Status{digestFacts: digestFacts{SessionID: a.key.sessionID}})
+		m.actors[a.key] = a
+		t.Cleanup(func() { delete(m.actors, a.key) })
+
+		page, cursor, err := m.Entries(t.Context(), a.key.sessionID, "", 100)
+		require.NoError(t, err)
+		assert.NotNil(t, page) // the shutdown path never hands back a nil slice
+		assert.Empty(t, page)
+		assert.Empty(t, cursor)
+	})
+
 	t.Run("follows_a_restarted_instance", func(t *testing.T) {
 		m, home := newTestFleet(t, nil)
 		old := fleettest.New(t, home, fleettest.Options{SessionID: "01RESTART00000000"})

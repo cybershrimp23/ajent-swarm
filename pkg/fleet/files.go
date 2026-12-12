@@ -106,9 +106,10 @@ func splitQuery(cwd, query string) (dir, base, relPrefix string) {
 		return dir, "", ""
 	}
 	if strings.HasPrefix(query, "/") { // absolute (the ~ form expanded above)
-		dir = filepath.Dir(filepath.Clean(query))
-	} else if typed != "" {
-		dir = filepath.Join(cwd, typed)
+		dir = "/"
+	}
+	if typed != "" {
+		dir = filepath.Join(dir, typed) // Clean drops a trailing separator
 	}
 	if !endsSep {
 		base = strings.ToLower(filepath.Base(query))

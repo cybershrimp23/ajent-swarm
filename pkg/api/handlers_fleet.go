@@ -27,7 +27,7 @@ func (s *apiServer) handleSessionEntries(w http.ResponseWriter, r *http.Request)
 		writeCommandFailure(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, entriesPage{Entries: entries, Cursor: cursor})
+	writeJSON(w, http.StatusOK, entriesPage{Entries: orEmptySlice(entries), Cursor: cursor})
 }
 
 // entriesPage is one page of committed history plus the cursor to continue.

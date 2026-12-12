@@ -764,10 +764,7 @@ describe('FocusedWorkspace', () => {
 
   it('toasts a refused group drop through the shared stack', async () => {
     routes.set('/api/sessions/01AAAAAAAAAAAAAA/group', () =>
-      Response.json(
-        { error: 'too_many_groups', message: 'the group registry is full' },
-        { status: 429 },
-      ),
+      Response.json({ error: 'too_many_groups', message: 'too many groups' }, { status: 429 }),
     )
     renderFocused()
     await openSocket()
@@ -783,8 +780,10 @@ describe('FocusedWorkspace', () => {
       rows[0].dispatchEvent(new Event('dragend', { bubbles: true }))
     })
 
-    // the server's reason reaches the user, nothing opens
-    expect(await screen.findByRole('alert')).toHaveTextContent('the group registry is full')
+    // the refusal humanizes through the shared stack, nothing opens
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Too many groups. Dissolve one before creating another.',
+    )
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 

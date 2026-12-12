@@ -257,9 +257,11 @@ func TestJobs(t *testing.T) {
 			StartedAt: past})
 		require.NoError(t, err)
 
-		n, err := st.PruneAbandonedQueued(ctx)
+		res, err := st.PruneAbandonedQueued(ctx)
 		require.NoError(t, err)
-		assert.Equal(t, int64(2), n)
+		assert.Equal(t, int64(2), res.Pruned)
+		assert.Equal(t, int64(1), res.Held)     // the held row waits on its run
+		assert.Equal(t, int64(1), res.Unlinked) // the crashed row's settled run
 
 		_, err = st.JobByID(ctx, abandoned)
 		require.ErrorIs(t, err, ErrNotFound)
@@ -270,6 +272,42 @@ func TestJobs(t *testing.T) {
 		survivor, err := st.RunByID(ctx, crashID)
 		require.NoError(t, err)
 		assert.Nil(t, survivor.JobID) // history reads as an ad-hoc manual run
+	})
+
+	t.Run("prune_survives_orphaned_runs", func(t *testing.T) {
+		st := newTestStore(t)
+		ctx := t.Context()
+
+		past := time.Unix(4000, 0)
+
+		// deleting a live fire unlinks its running row: one NULL job_id under
+		// the old NOT IN turned every comparison UNKNOWN and pruned nothing
+		doomed, err := st.CreateJob(ctx, sampleJob("doomed"))
+		require.NoError(t, err)
+		_, err = st.BeginManualRun(ctx, doomed, false, 4, Run{JobID: &doomed,
+			Trigger: TriggerSchedule, Status: RunRunning, StartedAt: past})
+		require.NoError(t, err)
+		require.NoError(t, st.DeleteJob(ctx, doomed))
+
+		j := sampleJob("abandoned") // unrelated queued row in the crash shape
+		j.Queued = true
+		abandoned, err := st.CreateJob(ctx, j)
+		require.NoError(t, err)
+
+		res, err := st.PruneAbandonedQueued(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), res.Pruned)
+		assert.Zero(t, res.Held)     // the orphan run holds no job's seat
+		assert.Zero(t, res.Unlinked) // the abandoned row has no runs of its own
+
+		_, err = st.JobByID(ctx, abandoned)
+		require.ErrorIs(t, err, ErrNotFound)
+
+		runs, err := st.Runs(ctx, 0, 10)
+		require.NoError(t, err)
+		require.Len(t, runs, 1) // the orphaned live run survives untouched
+		assert.Nil(t, runs[0].JobID)
+		assert.Equal(t, RunRunning, runs[0].Status)
 	})
 
 	t.Run("due_jobs_filter_and_order", func(t *testing.T) {

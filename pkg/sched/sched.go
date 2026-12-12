@@ -100,10 +100,20 @@ func (s *Scheduler) Start(ctx context.Context) {
 
 	// a crash mid-run leaves queued rows with no slot and no watcher to finish
 	// them, the sweep above already settled their runs
-	if n, err := s.store.PruneAbandonedQueued(bookkeeping); err != nil {
+	res, err := s.store.PruneAbandonedQueued(bookkeeping)
+	if err != nil {
 		s.log.Warn("queued-job sweep failed", "err", err)
-	} else if n > 0 {
-		s.log.Info("removed queued jobs abandoned by a restart", "count", n)
+	} else {
+		if res.Pruned > 0 {
+			s.log.Info("removed queued jobs abandoned by a restart",
+				"jobs", res.Pruned, "runs", res.Unlinked)
+		}
+		// the startup sweep settles every live run first, so any hold means
+		// that sweep failed and these rows stay parked until the next restart
+		if res.Held > 0 {
+			s.log.Warn("queued jobs left waiting on unsettled runs",
+				"count", res.Held)
+		}
 	}
 
 	s.wg.Add(1)

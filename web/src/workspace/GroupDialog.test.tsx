@@ -352,12 +352,12 @@ describe('GroupDialog', () => {
     const user = await open()
 
     stubReply('/api/groups/grp_1', () =>
-      Response.json({ error: 'group_not_found', message: 'dissolved elsewhere' }, { status: 404 }),
+      Response.json({ error: 'group_not_found' }, { status: 404 }),
     )
     await user.click(screen.getByRole('radio', { name: 'Color 5' }))
 
-    // the server's reason reaches the user through the shared stack
-    expect(await screen.findByRole('alert')).toHaveTextContent('dissolved elsewhere')
+    // a stale group id reads as gone, not as a failed write
+    expect(await screen.findByRole('alert')).toHaveTextContent('This group no longer exists.')
     expect(screen.getByRole('dialog', { name: 'Session group' })).toBeInTheDocument()
   })
 })

@@ -493,33 +493,63 @@ func (s *Store) FailInterruptedRuns(ctx context.Context, now time.Time, reason s
 	return n, nil
 }
 
+// abandonedQueuedShape matches rows in the crash state the prune targets:
+// parked by the queue endpoint, still enabled, their slot already claimed.
+const abandonedQueuedShape = `queued = 1 AND enabled = 1 AND next_run_at IS NULL`
+
+// liveRunForJob probes for a run still occupying its job. The correlated
+// EXISTS matters: runs.job_id is nullable (ad-hoc manual rows) and one NULL
+// under NOT IN turns every row UNKNOWN, silently disabling the prune.
+const liveRunForJob = `SELECT 1 FROM runs WHERE status IN ` + liveRunStatuses +
+	` AND job_id = jobs.id`
+
+// PrunedQueued reports what one abandoned-queued sweep did.
+type PrunedQueued struct {
+	Pruned   int64 // rows deleted: no slot, nothing live to settle them
+	Held     int64 // rows kept: a live run may still finish them
+	Unlinked int64 // the pruned rows' runs, now reading as ad-hoc manual history
+}
+
 // PruneAbandonedQueued deletes queued rows a crash mid-run left behind: no
-// scheduled slot and no live run, so nothing else will ever remove them.
-// Only enabled rows match, since the queue endpoint never stores a disabled
-// one and a user-disabled row deserves its restart. Run rows survive
-// unlinked, reading as ad-hoc manual runs afterwards.
-func (s *Store) PruneAbandonedQueued(ctx context.Context) (int64, error) {
-	const abandoned = `queued = 1 AND enabled = 1 AND next_run_at IS NULL
-        AND id NOT IN (SELECT job_id FROM runs WHERE status IN ` + liveRunStatuses + `)`
+// scheduled slot and no live run, so nothing else will ever remove them. Only
+// enabled rows match, since the queue endpoint never stores a disabled one and
+// a user-disabled row deserves its restart. Rows a live run still holds are
+// kept and reported as Held; run rows survive unlinked, reading as ad-hoc
+// manual runs afterwards.
+func (s *Store) PruneAbandonedQueued(ctx context.Context) (PrunedQueued, error) {
+	const (
+		abandoned = abandonedQueuedShape + ` AND NOT EXISTS (` + liveRunForJob + `)`
+		held      = abandonedQueuedShape + ` AND EXISTS (` + liveRunForJob + `)`
+	)
+	var out PrunedQueued
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, fmt.Errorf("prune abandoned queued jobs: %w", err)
+		return out, fmt.Errorf("prune abandoned queued jobs: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err = tx.ExecContext(ctx, `UPDATE runs SET job_id = NULL WHERE job_id IN
-        (SELECT id FROM jobs WHERE `+abandoned+`)`); err != nil {
-		return 0, fmt.Errorf("prune abandoned queued jobs: %w", err)
-	}
-	res, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE `+abandoned)
+	// the doomed rows' history reads as ad-hoc manual runs afterwards
+	res, err := tx.ExecContext(ctx, `UPDATE runs SET job_id = NULL WHERE job_id IN
+        (SELECT id FROM jobs WHERE `+abandoned+`)`)
 	if err != nil {
-		return 0, fmt.Errorf("prune abandoned queued jobs: %w", err)
+		return out, fmt.Errorf("prune abandoned queued jobs: %w", err)
 	}
-	n, err := res.RowsAffected()
+	out.Unlinked, _ = res.RowsAffected()
+
+	res, err = tx.ExecContext(ctx, `DELETE FROM jobs WHERE `+abandoned)
 	if err != nil {
-		return 0, fmt.Errorf("prune abandoned queued jobs: %w", err)
+		return out, fmt.Errorf("prune abandoned queued jobs: %w", err)
 	}
-	return n, tx.Commit()
+	out.Pruned, _ = res.RowsAffected()
+
+	// rows a live run still holds are reported, never silently skipped
+	err = tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM jobs WHERE `+held).Scan(&out.Held)
+	if err != nil {
+		return out, fmt.Errorf("prune abandoned queued jobs: %w", err)
+	}
+	return out, tx.Commit()
 }
 
 // PruneRuns deletes run rows older than cutoff and then keeps at most keepMax

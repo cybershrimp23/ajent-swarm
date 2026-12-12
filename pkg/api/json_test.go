@@ -22,6 +22,7 @@ func TestReadRequest(t *testing.T) {
 		wantLine   string
 	}{
 		{name: "decodes_a_strict_body", body: `{"line":"hi"}`, wantOK: true, wantLine: "hi"},
+		{name: "accepts_trailing_whitespace", body: "{\"line\":\"hi\"}\n\t", wantOK: true, wantLine: "hi"},
 		{name: "unknown_field_rejected", body: `{"line":"hi","typo":1}`,
 			wantStatus: http.StatusBadRequest, wantCode: "invalid_request"},
 		{name: "garbage_rejected", body: `not json`,
@@ -30,6 +31,10 @@ func TestReadRequest(t *testing.T) {
 			wantStatus: http.StatusBadRequest, wantCode: "invalid_request"},
 		{name: "oversize_rejected", body: `{"line":"` + strings.Repeat("x", maxBodyBytes) + `"}`,
 			wantStatus: http.StatusRequestEntityTooLarge, wantCode: "body_too_large"},
+		{name: "trailing_value_rejected", body: `{"line":"hi"} {"line":"bye"}`,
+			wantStatus: http.StatusBadRequest, wantCode: "invalid_request"},
+		{name: "trailing_garbage_rejected", body: `{"line":"hi"} junk`,
+			wantStatus: http.StatusBadRequest, wantCode: "invalid_request"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -55,15 +60,31 @@ func TestReadRequest(t *testing.T) {
 func TestReadOptionalRequest(t *testing.T) {
 	t.Parallel()
 
-	var dst struct {
-		Line string `json:"line"`
-	}
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil)
+	t.Run("empty_body_ok", func(t *testing.T) {
+		var dst struct {
+			Line string `json:"line"`
+		}
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil)
 
-	ok := readOptionalRequest(rec, req, &dst)
+		ok := readOptionalRequest(rec, req, &dst)
 
-	assert.True(t, ok)
-	assert.Empty(t, dst.Line)
-	assert.Empty(t, rec.Body.String()) // nothing written, the handler answers
+		assert.True(t, ok)
+		assert.Empty(t, dst.Line)
+		assert.Empty(t, rec.Body.String()) // nothing written, the handler answers
+	})
+
+	t.Run("trailing_value_rejected", func(t *testing.T) {
+		var dst struct {
+			Line string `json:"line"`
+		}
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(`{} {}`))
+
+		ok := readOptionalRequest(rec, req, &dst)
+
+		assert.False(t, ok)
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Contains(t, rec.Body.String(), "invalid_request")
+	})
 }

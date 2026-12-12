@@ -138,6 +138,20 @@ func TestSplitQuery(t *testing.T) {
 			wantBase:      "ng",
 			wantRelPrefix: "/etc/",
 		},
+		{
+			name:          "absolute_trailing_slash_completes_inside",
+			query:         "/etc/",
+			wantDir:       "/etc",
+			wantBase:      "",
+			wantRelPrefix: "/etc/",
+		},
+		{
+			name:          "slash_alone_lists_root",
+			query:         "/",
+			wantDir:       "/",
+			wantBase:      "",
+			wantRelPrefix: "/",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -145,6 +159,85 @@ func TestSplitQuery(t *testing.T) {
 			assert.Equal(t, tc.wantDir, dir)
 			assert.Equal(t, tc.wantBase, base)
 			assert.Equal(t, tc.wantRelPrefix, relPrefix)
+		})
+	}
+}
+
+func TestSplitQueryTilde(t *testing.T) {
+	// not parallel: pins HOME for the ~ expansion, t.Setenv refuses it
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	cwd := filepath.Join(home, "project")
+	cases := []struct {
+		name          string
+		query         string
+		wantDir       string
+		wantBase      string
+		wantRelPrefix string
+	}{
+		{
+			name:          "tilde_trailing_slash_completes_inside",
+			query:         "~/",
+			wantDir:       home,
+			wantBase:      "",
+			wantRelPrefix: home + "/",
+		},
+		{
+			name:          "tilde_nested_trailing_slash",
+			query:         "~/src/",
+			wantDir:       filepath.Join(home, "src"),
+			wantBase:      "",
+			wantRelPrefix: home + "/src/",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, base, relPrefix := splitQuery(cwd, tc.query)
+			assert.Equal(t, tc.wantDir, dir)
+			assert.Equal(t, tc.wantBase, base)
+			assert.Equal(t, tc.wantRelPrefix, relPrefix)
+		})
+	}
+}
+
+func TestCompleteFiles(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "src", "inner"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "main.go"), []byte("x"), 0o600))
+
+	for _, tc := range []struct {
+		name  string
+		query string
+		want  []string
+	}{
+		{
+			name:  "relative_trailing_slash",
+			query: "src/",
+			want:  []string{"src/inner/"},
+		},
+		{
+			name:  "absolute_trailing_slash",
+			query: filepath.Join(root, "src") + "/",
+			want:  []string{filepath.Join(root, "src", "inner") + "/"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items := completeFiles(root, tc.query)
+			// every fragment must resolve on disk, dir and relPrefix cannot drift
+			fragments := make([]string, 0, len(items))
+			for _, it := range items {
+				target := filepath.Clean(it.Path)
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(root, target)
+				}
+				_, err := os.Stat(target)
+				require.NoError(t, err)
+				fragments = append(fragments, it.Path)
+			}
+			assert.Equal(t, tc.want, fragments)
 		})
 	}
 }
