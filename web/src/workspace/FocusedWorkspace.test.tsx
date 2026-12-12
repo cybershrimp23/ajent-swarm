@@ -1161,6 +1161,10 @@ describe('FocusedWorkspace', () => {
     // the caret sits on a row while the menu holds the overlay layer: Enter
     // belongs to the layer, the row neither opens nor picks under it
     rows[0].focus()
+    // every real right-click fires pointerdown first, so MenuPopover's shared
+    // input-modality flag reads pointer and the open never steals focus into
+    // its items (fireEvent.contextMenu alone would leave a stale key press)
+    fireEvent.pointerDown(rows[1])
     fireEvent.contextMenu(rows[1], { clientX: 10, clientY: 10 })
     expect(await screen.findByRole('menu')).toBeInTheDocument()
     await user.keyboard('{Enter}')
