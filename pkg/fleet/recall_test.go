@@ -338,9 +338,13 @@ func TestRecallLines(t *testing.T) {
 		require.NoError(t, m.SubmitTracked(t.Context(), f.SessionID(),
 			ctl.SubmitParams{Line: "listed prompt", PendingID: "c1"}))
 
-		rows, err := m.RecallLines(t.Context(), f.SessionID(), "", 10)
-		require.NoError(t, err)
-		require.Len(t, rows, 1)
+		// the mirror write rides after the submit reply on the actor, so poll for it
+		var rows []RecallLine
+		require.Eventually(t, func() bool {
+			r, err := m.RecallLines(t.Context(), f.SessionID(), "", 10)
+			rows = r
+			return err == nil && len(rows) == 1
+		}, 2*time.Second, testPoll)
 		assert.Equal(t, "listed prompt", rows[0].Text)
 	})
 
@@ -404,9 +408,14 @@ func TestRecallLines(t *testing.T) {
 			ctl.SubmitParams{Line: "from the web", PendingID: "c1"}))
 		appendTypedLine(t, "/repo", "from the web") // upstream's serve driver records it too
 
-		rows, err := m.RecallLines(t.Context(), f.SessionID(), "", 10)
-		require.NoError(t, err)
-		require.Len(t, rows, 1)
+		// the mirror write rides after the submit reply on the actor, so poll for
+		// it: once landed it outranks the typed line's zero record time
+		var rows []RecallLine
+		require.Eventually(t, func() bool {
+			r, err := m.RecallLines(t.Context(), f.SessionID(), "", 10)
+			rows = r
+			return err == nil && len(rows) == 1 && !rows[0].CreatedAt.IsZero()
+		}, 2*time.Second, testPoll)
 		assert.Equal(t, "from the web", rows[0].Text)
 		assert.False(t, rows[0].CreatedAt.IsZero()) // the mirror's record time outranks zero
 		assert.NotZero(t, rows[0].ID)               // and the mirror id survives the merge
@@ -462,7 +471,13 @@ func TestRecallLines(t *testing.T) {
 			ctl.SubmitParams{Line: "workspace prompt", PendingID: "c1"}))
 		appendTypedLine(t, "/repo", "cli workspace prompt")
 
-		rows := m.RecallLinesForWorkspace(t.Context(), "/repo", "workspace", 10)
+		// the mirror write rides after the submit reply on the actor, so poll for
+		// it: once landed it leads the typed-only line in the listing order
+		var rows []RecallLine
+		require.Eventually(t, func() bool {
+			rows = m.RecallLinesForWorkspace(t.Context(), "/repo", "workspace", 10)
+			return len(rows) == 2
+		}, 2*time.Second, testPoll)
 		assert.Equal(t, []string{"workspace prompt", "cli workspace prompt"}, recallTexts(rows))
 	})
 

@@ -1042,6 +1042,20 @@ func (f failingDeleteStore) DeleteChild(context.Context, int64) error {
 	return errors.New("store down")
 }
 
+// TestStopAlreadyExited pins stop integration for external sessions: a
+// session that ended on its own stops quietly even though no /exit can land,
+// since its control connection is already down by then.
+func TestStopAlreadyExited(t *testing.T) {
+	m, home := newTestFleet(t, nil)
+	f := fleettest.New(t, home, fleettest.Options{SessionID: "01STOPEXITED000001"})
+	f.WriteRegistry(t, os.Getpid(), time.Now())
+	waitForState(t, m, f.SessionID(), ChildOnline)
+
+	f.Exit("done")
+	waitForState(t, m, f.SessionID(), ChildExited)
+	require.NoError(t, m.StopSession(t.Context(), f.SessionID()))
+}
+
 func TestDropChild(t *testing.T) {
 	t.Parallel()
 

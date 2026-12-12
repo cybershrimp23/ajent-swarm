@@ -411,6 +411,12 @@ func (m *Manager) stopSession(ctx context.Context, sessionID string) error {
 
 	if cp == nil {
 		if !exited {
+			// the /exit reply can lose a select race against the session exiting on
+			// that very line, so confirm the end before refusing: an already-exited
+			// stop succeeds quietly
+			if m.awaitEnded(a, nil, pid, m.exitGrace) {
+				return nil
+			}
 			return fmt.Errorf("session %s cannot be stopped: its control connection is down"+
 				" and it is not a swarm child", sessionID)
 		}
