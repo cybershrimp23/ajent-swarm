@@ -33,9 +33,9 @@ interface LongPressHandlers {
   dragging: boolean // true once a fired hold converted into a drag
   onPointerDown: (ev: ReactPointerEvent) => void
   onPointerMove: (ev: ReactPointerEvent) => void
-  onPointerUp: () => void
-  onPointerLeave: () => void
-  onPointerCancel: () => void
+  onPointerUp: (ev: ReactPointerEvent) => void
+  onPointerLeave: (ev: ReactPointerEvent) => void
+  onPointerCancel: (ev: ReactPointerEvent) => void
 }
 
 // useLongPress fires after a held touch, any early release or pointer leaving
@@ -44,9 +44,12 @@ interface LongPressHandlers {
 // tap stays ordinary. With a drag config the machine extends past the hold:
 // the fired hold captures the pointer, further movement past the slop lifts
 // the row into a drag, and a release over a droppable row reports the drop
-// through the config. A fired hold or drag also swallows the tap its release
-// synthesizes, wherever that click lands, so holding to open the menu or
-// dragging onto a row never reads as opening the row beneath.
+// through the config. One pointer owns a press per BottomSheet's
+// ownership rule: later fingers can neither steer nor end it on any exit
+// path. A fired
+// hold or drag also swallows the tap its release synthesizes, wherever that
+// click lands, so holding to open the menu or dragging onto a row never
+// reads as opening the row beneath.
 export function useLongPress(
   onLongPress: (x: number, y: number) => void,
   drag?: LongPressDrag,
@@ -64,9 +67,11 @@ export function useLongPress(
   // fired marks a hold that ran past the threshold this gesture. Its release
   // must not leak through as a tap, and only a fired hold may drag.
   const fired = useRef(false)
-  // the press's element and pointer, captured at down so the drag can keep
-  // every later move once the hold takes the pointer
+  // the press's element, captured at down so the drag can keep every later
+  // move once the hold takes the pointer
   const pressEl = useRef<HTMLElement | null>(null)
+  // the owning pointer's id, -1 while idle; every handler refuses foreign
+  // pointers and down never adopts one mid-press
   const pointerId = useRef(-1)
   // draggingRef mirrors `dragging` for the event handlers, which need the
   // gesture's state synchronously, not a render later
@@ -169,6 +174,7 @@ export function useLongPress(
     }
     fired.current = false
     pressEl.current = null // the capture dies with the pointer's up or cancel
+    pointerId.current = -1
   }
 
   // release ends the gesture, after a fired hold it also arms the blocker,
@@ -184,7 +190,9 @@ export function useLongPress(
     pressed,
     dragging,
     onPointerDown: (ev) => {
-      if (!ev.isPrimary) return
+      // only primary contacts start a press, and one in flight never adopts
+      // another pointer
+      if (!ev.isPrimary || pointerId.current !== -1) return
       stopClickBlock.current?.() // a new gesture never inherits the last blocker
       if (timer.current !== null) clearTimeout(timer.current) // nor the last timer
       fired.current = false
@@ -215,7 +223,8 @@ export function useLongPress(
     // and cancels, a fired hold past the slop lifts into a drag, and a live
     // drag just tracks its target
     onPointerMove: (ev) => {
-      if (!ev.isPrimary) return
+      // only the owning pointer steers, cross-type primaries included
+      if (!ev.isPrimary || ev.pointerId !== pointerId.current) return
       lastX.current = ev.clientX
       lastY.current = ev.clientY
       const dx = Math.abs(ev.clientX - startX.current)
@@ -232,7 +241,9 @@ export function useLongPress(
       }
       reportTarget(targetUnder(ev.clientX, ev.clientY))
     },
-    onPointerUp: () => {
+    onPointerUp: (ev) => {
+      // a foreign finger lifting never ends another's press
+      if (ev.pointerId !== pointerId.current) return
       // the target resolves at the release point, the last move can lag it
       const target = draggingRef.current ? targetUnder(lastX.current, lastY.current) : null
       if (fired.current) armClickBlock()
@@ -240,8 +251,15 @@ export function useLongPress(
       cancel()
       if (target !== null) dragRef.current?.onDrop(target)
     },
-    onPointerLeave: release,
-    onPointerCancel: () => {
+    onPointerLeave: (ev) => {
+      // a foreign pointer crossing out never releases the press
+      if (ev.pointerId !== pointerId.current) return
+      release()
+    },
+    onPointerCancel: (ev) => {
+      // only the owning pointer cancels, matching BottomSheet: a second
+      // finger losing to a system gesture keeps its drag alive
+      if (ev.pointerId !== pointerId.current) return
       finish(false)
       cancel()
     },

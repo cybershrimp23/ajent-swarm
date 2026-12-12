@@ -14,9 +14,10 @@ import type { PointerEvent as ReactPointerEvent } from 'react'
 // past the hold: movement lifts the row into a drag whose target is the
 // [data-session-id] row under the pointer, releasing over one drops.
 
-function pointerEvent(isPrimary = true, x = 0, y = 0): ReactPointerEvent {
+function pointerEvent(isPrimary = true, x = 0, y = 0, id = 1): ReactPointerEvent {
   return {
     isPrimary,
+    pointerId: id,
     clientX: x,
     clientY: y,
     // the hook reads nothing else off the event
@@ -128,7 +129,7 @@ describe('useLongPress', () => {
       const { result } = renderHook(() => useLongPress(onLongPress))
       act(() => {
         result.current.onPointerDown(pointerEvent())
-        result.current.onPointerUp()
+        result.current.onPointerUp(pointerEvent())
       })
       await act(() => vi.advanceTimersByTimeAsync(1_000))
       expect(onLongPress).not.toHaveBeenCalled()
@@ -215,6 +216,41 @@ describe('useLongPress', () => {
         result.current.onPointerDown(pointerEvent(true, 0, 0))
         // a second finger's travel is noise to this gesture
         result.current.onPointerMove(pointerEvent(false, 200, 200))
+        await vi.advanceTimersByTimeAsync(500)
+      })
+      expect(onLongPress).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('foreign movement leaves the hold running', async () => {
+    vi.useFakeTimers()
+    try {
+      const onLongPress = vi.fn()
+      const { result } = renderHook(() => useLongPress(onLongPress))
+      await act(async () => {
+        result.current.onPointerDown(pointerEvent(true, 0, 0, 1))
+        // even a primary-typed stranger drifting past the slop never voids
+        // another pointer's hold
+        result.current.onPointerMove(pointerEvent(true, 20, 4, 2))
+        await vi.advanceTimersByTimeAsync(500)
+      })
+      expect(onLongPress).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('foreign lift leaves the hold running', async () => {
+    vi.useFakeTimers()
+    try {
+      const onLongPress = vi.fn()
+      const { result } = renderHook(() => useLongPress(onLongPress))
+      await act(async () => {
+        result.current.onPointerDown(pointerEvent(true, 0, 0, 1))
+        // a second finger tapping the row lifts without touching the hold
+        result.current.onPointerUp(pointerEvent(false, 4, 2, 2))
         await vi.advanceTimersByTimeAsync(500)
       })
       expect(onLongPress).toHaveBeenCalledTimes(1)
@@ -620,6 +656,121 @@ describe('useLongPress drag', () => {
       })
       expect(drag.onDrop).not.toHaveBeenCalled()
       expect(drag.onDragEnd).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('foreign lift never drops nor ends', async () => {
+    vi.useFakeTimers()
+    try {
+      const drag = dragCallbacks()
+      render(<DragHarness onLongPress={vi.fn()} onTapTarget={() => {}} {...drag} />)
+      const row = screen.getByTestId('row')
+      const target = screen.getByTestId('target')
+
+      under.set(target)
+      await holdLift(row)
+      // a second finger lifting anywhere over the dragged row is noise: no
+      // group write resolves from the owner's tracked position
+      act(() => {
+        row.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 2 }))
+      })
+      expect(drag.onDrop).not.toHaveBeenCalled()
+      expect(drag.onDragEnd).not.toHaveBeenCalled()
+
+      // the owner's own lift still drops where it was released
+      release(row)
+      expect(drag.onDrop).toHaveBeenCalledTimes(1)
+      expect(drag.onDrop).toHaveBeenCalledWith('B')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('foreign leave keeps the drag alive', async () => {
+    vi.useFakeTimers()
+    try {
+      const drag = dragCallbacks()
+      render(<DragHarness onLongPress={vi.fn()} onTapTarget={() => {}} {...drag} />)
+      const row = screen.getByTestId('row')
+      const target = screen.getByTestId('target')
+
+      under.set(target)
+      await holdLift(row)
+      // a second finger sliding off the source row never cancels the owner's
+      // drag nor arms its release-tap blocker
+      act(() => {
+        row.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, pointerId: 2 }))
+      })
+      expect(drag.onDragEnd).not.toHaveBeenCalled()
+
+      // the owner's own exit still releases it, with no drop underneath
+      act(() => {
+        row.dispatchEvent(
+          new PointerEvent('pointerout', { bubbles: true, isPrimary: true, pointerId: 1 }),
+        )
+      })
+      expect(drag.onDragEnd).toHaveBeenCalledTimes(1)
+      expect(drag.onDrop).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('foreign cancel keeps the drag alive', async () => {
+    vi.useFakeTimers()
+    try {
+      const drag = dragCallbacks()
+      render(<DragHarness onLongPress={vi.fn()} onTapTarget={() => {}} {...drag} />)
+      const row = screen.getByTestId('row')
+      const target = screen.getByTestId('target')
+
+      under.set(target)
+      await holdLift(row)
+      // a second finger losing to a system gesture leaves the drag running,
+      // like BottomSheet: only the owning pointer cancels
+      act(() => {
+        row.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true, pointerId: 2 }))
+      })
+      expect(drag.onDragEnd).not.toHaveBeenCalled()
+
+      release(row)
+      expect(drag.onDrop).toHaveBeenCalledWith('B')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('second press never adopts the drag', async () => {
+    vi.useFakeTimers()
+    try {
+      const onLongPress = vi.fn()
+      const drag = dragCallbacks()
+      render(<DragHarness onLongPress={onLongPress} onTapTarget={() => {}} {...drag} />)
+      const row = screen.getByTestId('row')
+      const target = screen.getByTestId('target')
+
+      under.set(target)
+      await holdLift(row)
+      expect(drag.onDragStart).toHaveBeenCalledTimes(1)
+
+      // a press in flight never hands the gesture to another pointer: no new
+      // hold starts and the newcomer's lift ends nothing
+      act(() => {
+        row.dispatchEvent(
+          new PointerEvent('pointerdown', { bubbles: true, isPrimary: true, pointerId: 2 }),
+        )
+      })
+      await act(() => vi.advanceTimersByTimeAsync(600))
+      expect(onLongPress).toHaveBeenCalledTimes(1)
+
+      act(() => {
+        row.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 2 }))
+      })
+      expect(drag.onDrop).not.toHaveBeenCalled()
+      release(row)
+      expect(drag.onDrop).toHaveBeenCalledWith('B')
     } finally {
       vi.useRealTimers()
     }

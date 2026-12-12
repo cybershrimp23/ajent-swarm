@@ -173,7 +173,9 @@ describe('SwitcherRows', () => {
     await act(() => vi.advanceTimersByTimeAsync(500))
     vi.useRealTimers()
     act(() => {
-      element.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }))
+      element.dispatchEvent(
+        new PointerEvent('pointerup', { bubbles: true, isPrimary: true, pointerId: 1 }),
+      )
       container.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     })
     return user
