@@ -204,6 +204,7 @@ type sessionActor struct {
 	done chan struct{}
 
 	// actor-goroutine-confined state below
+	// conn is set only once prepare succeeds and cleared by closeConn
 	conn       *client.Conn
 	transcript string // transcript file this instance's hello named
 	gen        uint64 // connection generation, stale messages drop by it
@@ -316,13 +317,13 @@ func (a *sessionActor) tryConnect() bool {
 			conn.Close() // wedged actor: fail open, reconnect resyncs
 		}
 	})
-	a.conn = conn
 
 	if err := a.prepare(conn, hello); err != nil {
 		conn.Close()
 		a.publishChild(ChildReconnecting, err.Error())
 		return false
 	}
+	a.conn = conn // committed past prepare: a failed dial must never read as live
 	a.backoff = a.mgr.dialBackoffBase
 	return true
 }
@@ -418,18 +419,16 @@ func (a *sessionActor) drainUpstream() {
 	for {
 		select {
 		case m := <-a.mailbox:
-			if up, ok := m.(msgUpstream); ok {
-				if up.gen == a.gen && a.state != ChildExited {
-					a.applyEvent(up.ev)
-				}
-				continue
-			}
 			a.handle(m)
 		default:
 			return
 		}
 	}
 }
+
+// current reports whether gen names the prepared connection still in place,
+// the only connection whose decoded events apply.
+func (a *sessionActor) current(gen uint64) bool { return gen == a.gen && a.conn != nil }
 
 // idleUntilStopped keeps serving subscribers with the final view after a clean
 // exit, tracking ends when the manager sees the record leave discovery.
@@ -448,7 +447,7 @@ func (a *sessionActor) idleUntilStopped() {
 func (a *sessionActor) handle(m actorMsg) {
 	switch msg := m.(type) {
 	case msgUpstream:
-		if msg.gen == a.gen {
+		if a.current(msg.gen) {
 			a.applyEvent(msg.ev)
 		}
 	case msgAttach:

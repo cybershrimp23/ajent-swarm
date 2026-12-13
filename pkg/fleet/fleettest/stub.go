@@ -70,6 +70,10 @@ type Stub struct {
 	conns    map[*stubConn]struct{}
 	dials    int // served hellos, so tests count dials
 
+	holdMethod string        // method whose next request parks, "" once the hold lifts
+	holdParked chan struct{} // closed once the held request waits
+	holdGate   chan struct{} // the held request blocks here until Release
+
 	refuseScript map[string]*ctl.Error  // scripted per-method refusals
 	refuseLeft   map[string]int         // remaining bound refusals per method
 	resultScript map[string]any         // scripted success payloads
@@ -275,6 +279,42 @@ func (f *Stub) Result(method string, result any) {
 	f.resultScript[method] = result
 }
 
+// Hold parks the next request for method until Release lets it through, so a
+// test can act on a consumer's connection that is live but mid-handshake. The
+// returned channel closes once that request waits.
+func (f *Stub) Hold(method string) <-chan struct{} {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.holdMethod = method
+	f.holdParked = make(chan struct{})
+	return f.holdParked
+}
+
+// Release lets the held request answer per the scripted rules like any other,
+// and lifts the hold.
+func (f *Stub) Release() {
+	f.mu.Lock()
+	gate := f.holdGate
+	f.holdMethod, f.holdParked, f.holdGate = "", nil, nil
+	f.mu.Unlock()
+	if gate != nil {
+		close(gate)
+	}
+}
+
+// gate parks the held method's first request on the channel it returns, nil
+// when nothing holds the method or a request already waits.
+func (f *Stub) gate(method string) chan struct{} {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.holdMethod != method || f.holdGate != nil {
+		return nil
+	}
+	f.holdGate = make(chan struct{})
+	close(f.holdParked)
+	return f.holdGate
+}
+
 // OnSubmit registers fn to run whenever the stub serves a submit request,
 // fired from the connection's serve loop once that request's reply is on the
 // wire, so a hook reacting with Exit still lets the round trip complete.
@@ -366,6 +406,9 @@ func (c *stubConn) handle(req ctl.Request) bool {
 
 // dispatch answers one request per the stub's rules, false closes the conn.
 func (c *stubConn) dispatch(req ctl.Request) bool {
+	if gate := c.s.gate(req.Method); gate != nil {
+		<-gate
+	}
 	if rp, ok := c.s.scripted(req); ok {
 		return c.reply(rp)
 	}
