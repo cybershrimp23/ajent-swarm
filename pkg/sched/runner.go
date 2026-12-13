@@ -162,12 +162,18 @@ func (s *Scheduler) execute(run store.Run, j store.Job) {
 			PendingID: pendingID(run),
 		})
 	})
+	var uncertain string
 	if err != nil {
-		s.finish(run, j, store.RunFailed, err.Error())
-		return
+		if !outcomeOpen(err) {
+			s.finish(run, j, store.RunFailed, err.Error())
+			return
+		}
+		// the link died around the call: a resend could run the prompt twice, so
+		// the stream alone settles whether the child took it
+		uncertain = err.Error()
 	}
 
-	status := s.awaitSettled(run, j, frames, resync)
+	status := s.awaitSettled(run, j, frames, resync, uncertain)
 	s.finish(run, j, status.status, status.err)
 }
 
@@ -277,7 +283,7 @@ func (s *Scheduler) controlRetry(ctx context.Context, verb string, call func() e
 			case <-time.After(submitEvery):
 			}
 		default:
-			return fmt.Errorf("%s refused: %s", verb, err.Error())
+			return fmt.Errorf("%s refused: %w", verb, err)
 		}
 	}
 }
@@ -317,6 +323,21 @@ func retriable(err error) bool {
 	}
 }
 
+// outcomeOpen reports whether a failed submit may still have landed: the link
+// died around the call, so the child's answer never arrived and only the stream
+// can tell whether it took the prompt. A coded refusal, a session nobody tracks
+// yet and a shutdown are definite answers.
+func outcomeOpen(err error) bool {
+	var ce *ctl.Error
+	switch {
+	case errors.As(err, &ce), errors.Is(err, fleet.ErrUnknownSession):
+		return false
+	case errors.Is(err, context.Canceled):
+		return false
+	}
+	return true
+}
+
 // watchState is the run watcher's reconciled view of one session, kept in step
 // with the TS session store: an init replaces the derived facts and resets the
 // watermark, events apply only above it.
@@ -325,6 +346,7 @@ type watchState struct {
 	seq uint64 // last applied event number, everything at or below is dropped
 
 	landed   bool // a committed entry carries our pendingId in its queueIds
+	queued   bool // our pendingId sits in the queue, taken but not committed yet
 	idle     bool // the session's rest state, counted once the prompt landed
 	dialogs  int  // open dialogs from the latest init, tracked by events since
 	awaiting bool // awaiting_input recorded on the run row
@@ -380,12 +402,12 @@ func (w *watchState) applyInit(f fleet.InitFrame) {
 	w.seq = 0
 	w.degraded = false
 	w.dialogs = len(f.State.Interactions)
-	// fold first: a late subscriber's landing lives only in the entry tail.
-	// Landing is sticky, a tail too short to hold it never un-commits it.
+	// fold in order: a late subscriber's landing lives only in the entry tail,
+	// and landing feeds idle below. Sticky: a short tail never un-commits it.
 	if slices.ContainsFunc(f.Entries, func(e ctl.Entry) bool { return landsEntry(e, w.pid) }) {
 		w.landed = true
 	}
-	// folded first, so an init with landing plus idle still concludes
+	w.queued = slices.ContainsFunc(f.State.QueuedRows, func(r ctl.QueueRow) bool { return r.ID == w.pid })
 	w.idle = w.landed && f.State.Idle
 }
 
@@ -420,6 +442,12 @@ func (w *watchState) applyEvent(ev ctl.Event, persist func(string)) outcome {
 		var d ctl.EntryData
 		if err := ev.Decode(&d); err == nil && landsEntry(d.Entry, w.pid) {
 			w.landed = true
+		}
+
+	case ctl.EventQueued: // a full replacement: our row may sit in it uncommitted
+		var d ctl.QueuedData
+		if err := ev.Decode(&d); err == nil {
+			w.queued = slices.ContainsFunc(d.Rows, func(r ctl.QueueRow) bool { return r.ID == w.pid })
 		}
 
 	case ctl.EventQueueDropped: // the prompt left the queue without committing
@@ -459,6 +487,10 @@ func (w *watchState) applyEvent(ev ctl.Event, persist func(string)) outcome {
 	return w.settle(persist)
 }
 
+// taken reports whether the child accepted the prompt: committed, or waiting
+// in its queue behind the running turn.
+func (w *watchState) taken() bool { return w.landed || w.queued }
+
 // settle derives transient status flips and any terminal conclusion from the
 // reconciled state.
 func (w *watchState) settle(persist func(status string)) outcome {
@@ -491,9 +523,12 @@ func runBudget(minutes int) (time.Duration, bool) {
 // awaitSettled consumes the run's stream until it concludes or its bounded
 // timeout lands. The watcher's requests for a fresh init flow out through
 // resync to the pump. The budget runs from the row's start, so launch time
-// counts, a job with no timeout watches unbounded.
+// counts, a job with no timeout watches unbounded. An uncertain submit, whose
+// answer was lost with the link, keeps watching until the stream shows the
+// prompt taken and records the submit failure once the submit window closes
+// without it.
 func (s *Scheduler) awaitSettled(run store.Run, j store.Job, frames <-chan []byte,
-	resync chan<- struct{}) outcome {
+	resync chan<- struct{}, uncertain string) outcome {
 	w := &watchState{pid: pendingID(run)}
 	persist := func(status string) {
 		run.Status = status
@@ -508,6 +543,13 @@ func (s *Scheduler) awaitSettled(run store.Run, j store.Job, frames <-chan []byt
 		}
 	}
 
+	var unanswered <-chan time.Time
+	if uncertain != "" {
+		timer := time.NewTimer(submitWait)
+		defer timer.Stop()
+		unanswered = timer.C
+	}
+
 	var timedOut <-chan time.Time
 	if budget, ok := runBudget(j.TimeoutMinutes); ok {
 		timer := time.NewTimer(time.Until(run.StartedAt.Add(budget)))
@@ -517,6 +559,9 @@ func (s *Scheduler) awaitSettled(run store.Run, j store.Job, frames <-chan []byt
 
 	for {
 		select {
+		case <-unanswered:
+			return outcome{store.RunFailed, uncertain}
+
 		case <-timedOut:
 			return outcome{store.RunTimeout, w.timeoutNote()}
 
@@ -527,6 +572,9 @@ func (s *Scheduler) awaitSettled(run store.Run, j store.Job, frames <-chan []byt
 			if o := w.apply(raw, persist, requestResync); o.status != "" {
 				return o
 			}
+			if unanswered != nil && w.taken() {
+				unanswered = nil // the child took the prompt, the run watches on
+			}
 		}
 	}
 }
@@ -536,10 +584,14 @@ func (w *watchState) timeoutNote() string {
 	if w.dialogs > 0 || w.awaiting {
 		return "parked at an open dialog until the timeout"
 	}
-	if !w.landed {
+	switch {
+	case !w.taken():
 		return "session never accepted the prompt before the timeout"
+	case w.queued: // taken, but still waiting behind a running turn
+		return "prompt stayed queued without committing before the timeout"
+	default:
+		return "prompt did not settle before the timeout"
 	}
-	return "prompt did not settle before the timeout"
 }
 
 // landsEntry reports whether one committed entry is our prompt's landing.

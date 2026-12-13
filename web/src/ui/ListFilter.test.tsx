@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { ListFilter } from './ListFilter'
 import { overlayEnter, overlayLeave } from './overlayStack'
@@ -12,6 +12,11 @@ import { stubCoarsePointer } from '../test/matchMedia'
 // waiting for a deliberate tap on touch, and the page-level extras: a polite
 // result count and the '/' hotkey that stands down inside fields and layers.
 describe('ListFilter', () => {
+  afterEach(() => {
+    // a coarse-pointer stub outliving its test keeps the next mount from focusing
+    vi.unstubAllGlobals()
+  })
+
   it('renders a labeled search box', () => {
     render(<ListFilter label="Filter sessions" value="" onChange={() => {}} />)
 

@@ -124,6 +124,15 @@ func (h *testHarness) scriptWatcher(run store.Run, j store.Job, frames ...[]byte
 func (h *testHarness) scriptResync(run store.Run, j store.Job,
 	onResync func(in chan<- []byte), frames ...[]byte) (string, string) {
 	h.t.Helper()
+	return h.scriptUncertain(run, j, "", onResync, frames...)
+}
+
+// scriptUncertain is scriptResync behind a submit whose answer was lost with
+// the link: uncertain is the failure the watcher records unless the stream
+// shows the prompt taken within the submit window.
+func (h *testHarness) scriptUncertain(run store.Run, j store.Job, uncertain string,
+	onResync func(in chan<- []byte), frames ...[]byte) (string, string) {
+	h.t.Helper()
 	in := make(chan []byte, len(frames)+8)
 	for _, f := range frames {
 		in <- f
@@ -143,9 +152,18 @@ func (h *testHarness) scriptResync(run store.Run, j store.Job,
 			}
 		}
 	}()
-	o := h.sched.awaitSettled(run, j, in, resync)
+	o := h.sched.awaitSettled(run, j, in, resync, uncertain)
 	close(quit)
 	return o.status, o.err
+}
+
+// shrinkSubmitWait scales the uncertain-submit window down, so a lost answer
+// records its failure in milliseconds instead of the production 15 seconds.
+func shrinkSubmitWait(t *testing.T, window time.Duration) {
+	t.Helper()
+	prev := submitWait
+	submitWait = window
+	t.Cleanup(func() { submitWait = prev })
 }
 
 // shrinkTimeout scales configured minutes down so tests arm real budgets in
@@ -420,7 +438,78 @@ func TestRunner(t *testing.T) {
 			queued,
 		)
 		assert.Equal(t, store.RunTimeout, status)
-		assert.Contains(t, note, "never accepted")
+		assert.Contains(t, note, "stayed queued")
+	})
+
+	t.Run("lost_answer_lands_on_stream", func(t *testing.T) {
+		h := newHarness(t, nil)
+		j := sampleJob(store.ScheduleOnce)
+		run := h.seedRun(h.addJob("watch", nil))
+
+		// the child took the prompt but the link died before its reply reached
+		// swarm: the landing plus idle on the stream complete the run
+		status, note := h.scriptUncertain(run, j, "submit refused: control connection closed", nil,
+			initFrame(),
+			landingFrame(pendingID(run)),
+			idleFrame(),
+		)
+		assert.Equal(t, store.RunOK, status)
+		assert.Empty(t, note)
+	})
+
+	t.Run("lost_answer_queued_counts_as_taken", func(t *testing.T) {
+		shrinkSubmitWait(t, 20*time.Millisecond)
+		shrinkTimeout(t)
+		j := sampleJob(store.ScheduleOnce)
+		j.TimeoutMinutes = 50 // 50 milliseconds: past the window, so the budget concludes
+		h := newHarness(t, nil)
+		run := h.seedRun(h.addJob("watch", nil))
+
+		// the prompt waits in the queue behind a running turn: the row proves the
+		// child took it, so the window closing never records the submit failure
+		queued := eventFrame(ctl.EventQueued, ctl.QueuedData{
+			Rows: []ctl.QueueRow{{ID: pendingID(run), Text: "go"}},
+		})
+		status, note := h.scriptUncertain(run, j, "submit refused: control connection closed", nil,
+			initFrame(),
+			queued,
+		)
+		assert.Equal(t, store.RunTimeout, status) // the budget concluded, not the window
+		assert.Contains(t, note, "stayed queued")
+	})
+
+	t.Run("lost_answer_unanswered_fails", func(t *testing.T) {
+		shrinkSubmitWait(t, 50*time.Millisecond)
+		h := newHarness(t, nil)
+		j := sampleJob(store.ScheduleOnce) // unbounded: only the window concludes
+		run := h.seedRun(h.addJob("watch", nil))
+
+		// an idle stream with no trace of the prompt: the window records the
+		// submit failure instead of watching a prompt that never was
+		status, note := h.scriptUncertain(run, j, "submit refused: control connection closed", nil,
+			initFrame(),
+			idleFrame(),
+		)
+		assert.Equal(t, store.RunFailed, status)
+		assert.Equal(t, "submit refused: control connection closed", note)
+	})
+
+	t.Run("lost_answer_resync_lands", func(t *testing.T) {
+		h := newHarness(t, nil)
+		j := sampleJob(store.ScheduleOnce)
+		run := h.seedRun(h.addJob("watch", nil))
+
+		// the landing committed while the link was down: the redial's resync
+		// init carries it, the same way a normally answered submit would
+		status, _ := h.scriptUncertain(run, j, "submit refused: control connection closed",
+			func(in chan<- []byte) {
+				in <- initWith(ctl.State{Idle: true}, landingEntry(pendingID(run)))
+			},
+			initFrame(),
+			childFrame(fleet.ChildReconnecting),
+			childFrame(fleet.ChildOnline),
+		)
+		assert.Equal(t, store.RunOK, status)
 	})
 
 	t.Run("zero_timeout_never_fires", func(t *testing.T) {
@@ -432,7 +521,7 @@ func TestRunner(t *testing.T) {
 
 		frames := make(chan []byte) // no traffic: only shutdown may conclude it
 		done := make(chan outcome, 1)
-		go func() { done <- h.sched.awaitSettled(run, j, frames, make(chan struct{}, 1)) }()
+		go func() { done <- h.sched.awaitSettled(run, j, frames, make(chan struct{}, 1), "") }()
 		h.sched.Stop()
 
 		var o outcome
@@ -606,6 +695,28 @@ func TestRunner(t *testing.T) {
 		h.runner.mu.Unlock()
 		assert.Equal(t, 3, attempts) // two refused, the third landed
 		assert.NotEmpty(t, got.SessionID)
+	})
+
+	t.Run("lost_answer_never_resends", func(t *testing.T) {
+		// the reply was lost with the link although the child took the prompt: the
+		// landing settles the run, a resend could run the prompt twice
+		h := newHarness(t, nil)
+		h.runner.submitErr = errors.New("control connection closed")
+		h.runner.submitErrLands = true
+		id := h.addJob("lost reply", func(j *store.Job) {
+			j.Prompt = "run the checks"
+			j.IntervalSeconds = 3600 // no second slot may race the attempt count
+			slot := time.Now().Add(10 * time.Millisecond)
+			j.NextRunAt = &slot
+		})
+		h.start(t.Context())
+
+		h.waitForRun(id, store.RunOK)
+
+		h.runner.mu.Lock()
+		attempts := len(h.runner.submits)
+		h.runner.mu.Unlock()
+		assert.Equal(t, 1, attempts)
 	})
 
 	t.Run("queued_run_keeps_session", func(t *testing.T) {

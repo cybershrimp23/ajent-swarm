@@ -338,7 +338,10 @@ func TestDaemon(t *testing.T) {
 				return false
 			}, 15*time.Second, 50*time.Millisecond)
 
-			assert.False(t, processAlive(pid))
+			// the pidfile and the listener go before the process itself: the
+			// remaining defers and the reaper lag behind on a starved machine
+			require.Eventually(t, func() bool { return !processAlive(pid) },
+				15*time.Second, 50*time.Millisecond)
 		})
 	})
 }

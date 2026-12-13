@@ -7,8 +7,15 @@ PNPM ?= pnpm
 
 # Frontend build wiring. pkg/web/dist is generated, never committed; a stamp
 # file lets make build rerun pnpm only when web sources actually changed.
+# Git-ignored paths drop out of WEB_SRC so test artifacts can never force an
+# unneeded rebuild that empties dist under a concurrent go build.
 DIST := pkg/web/dist
+WEB_SRC := $(shell find web -name node_modules -prune -o -type f -print 2>/dev/null \
+	| git check-ignore --stdin --non-matching --verbose 2>/dev/null | sed -n 's/^::[[:space:]]*//p')
+ifeq ($(strip $(WEB_SRC)),)
+# no-git checkout (tarball): assume a clean tree, only node_modules is noise
 WEB_SRC := $(shell find web -name node_modules -prune -o -type f -print 2>/dev/null)
+endif
 WEB_STAMP := pkg/web/.dist-stamp
 REAL_OK := $(shell test -f $(DIST)/index.html && test ! -e $(DIST)/assets/stub.js && echo yes)
 ifeq ($(REAL_OK),yes)

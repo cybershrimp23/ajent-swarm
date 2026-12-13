@@ -205,7 +205,11 @@ describe('RewindSheet', () => {
     )
     const phone = renderSheet()
 
-    await waitFor(() => expect(rowIDs(desktop.container)).toHaveLength(4))
+    // two independent loads: the desktop settling first says nothing about the phone
+    await waitFor(() => {
+      expect(rowIDs(desktop.container)).toHaveLength(4)
+      expect(rowIDs(phone.container)).toHaveLength(4)
+    })
     expect(rowIDs(phone.container)).toEqual(rowIDs(desktop.container))
     expect(rowIDs(desktop.container)).toEqual([
       'rewind-01U',

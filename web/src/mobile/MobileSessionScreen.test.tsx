@@ -349,7 +349,7 @@ describe('MobileSessionScreen', () => {
     // the default row carries no title, name or workspace
     expect(await screen.findByText('01MOBILE…')).toBeInTheDocument()
     // the cold deep link never leaves the bare product name behind either
-    expect(document.title).toBe('01MOBILE… · ajent-swarm')
+    await vi.waitFor(() => expect(document.title).toBe('01MOBILE… · ajent-swarm'))
   })
 
   it('titles the tab after the session label and a rename', async () => {

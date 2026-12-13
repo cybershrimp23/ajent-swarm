@@ -276,7 +276,8 @@ describe('JobsHome', () => {
     // the edit route names the job once its row is loaded
     await user.click(screen.getByRole('button', { name: 'go edit' }))
     expect(await screen.findByRole('heading', { name: 'Edit “nightly sweep”' })).toBeInTheDocument()
-    expect(document.title).toBe('Edit job nightly sweep · ajent-swarm')
+    // the title trails the commit by an effect, so it lands a beat after the row
+    await waitFor(() => expect(document.title).toBe('Edit job nightly sweep · ajent-swarm'))
   })
 
   it('reads a cold edit route as Job #id until the row lands', async () => {
@@ -286,7 +287,7 @@ describe('JobsHome', () => {
     expect(document.title).toBe('Job #5 · ajent-swarm')
 
     await screen.findByText('nightly sweep')
-    expect(document.title).toBe('Edit job nightly sweep · ajent-swarm')
+    await waitFor(() => expect(document.title).toBe('Edit job nightly sweep · ajent-swarm'))
   })
 
   it('renders job rows with schedule, next run and last status', async () => {

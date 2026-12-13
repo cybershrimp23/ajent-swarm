@@ -34,14 +34,16 @@ type fakeRunner struct {
 	subs      []fakeSub         // every subscription served, oldest first
 	resyncs   int               // Resync calls served
 
-	launchErr   error                // Launch fails with this when set
-	sessionID   string               // session id Launch returns
-	submitFailN int                  // the first N submits fail as unavailable
-	toolsSetErr error                // ToolsSet fails with this when set
-	titleErr    error                // SetTitle fails with this when set
-	blockLaunch chan struct{}        // set: Launch blocks until closed, per call
-	busyAt      map[string]time.Time // provider -> scripted activity moment
-	floors      map[string]time.Time // release floors, folded into busy at
+	launchErr      error                // Launch fails with this when set
+	sessionID      string               // session id Launch returns
+	submitFailN    int                  // the first N submits fail as unavailable
+	submitErr      error                // every later submit fails with this, uncoded like a lost link
+	submitErrLands bool                 // with submitErr: the child took the prompt before the link died
+	toolsSetErr    error                // ToolsSet fails with this when set
+	titleErr       error                // SetTitle fails with this when set
+	blockLaunch    chan struct{}        // set: Launch blocks until closed, per call
+	busyAt         map[string]time.Time // provider -> scripted activity moment
+	floors         map[string]time.Time // release floors, folded into busy at
 }
 
 // fakeSub is one subscription the fake served: tests drive its sink and drop
@@ -150,6 +152,12 @@ func (f *fakeRunner) Submit(_ context.Context, _ string, params ctl.SubmitParams
 		return ctl.Errf(ctl.CodeUnavailable, "session is still starting")
 	}
 	f.submits = append(f.submits, params)
+	if f.submitErr != nil {
+		if f.submitErrLands {
+			f.deliverToWatcher()
+		}
+		return f.submitErr
+	}
 	f.ops = append(f.ops, "submit")
 	f.deliverToWatcher()
 	return nil
@@ -231,8 +239,8 @@ func (f *fakeRunner) Resync(*fleet.Subscription) {
 // landingLocked reports the prompt a greeting reconciles, the latest submit's
 // pendingId. mu must be held.
 func (f *fakeRunner) landingLocked() (string, bool) {
-	if len(f.submits) == 0 {
-		return "", false
+	if len(f.submits) == 0 || (f.submitErr != nil && !f.submitErrLands) {
+		return "", false // nothing reached the session
 	}
 	return f.submits[len(f.submits)-1].PendingID, true
 }
