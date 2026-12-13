@@ -88,6 +88,10 @@ func (a titleStore) SessionTitles(ctx context.Context) (map[string]string, error
 	return a.st.SessionTitles(ctx)
 }
 
+func (a titleStore) SessionTitle(ctx context.Context, sessionID string) (string, bool, error) {
+	return a.st.SessionTitle(ctx, sessionID)
+}
+
 // settingsStore adapts the SQLite store to fleet's SettingsStore interface.
 type settingsStore struct{ st *store.Store }
 

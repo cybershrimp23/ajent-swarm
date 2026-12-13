@@ -32,10 +32,7 @@ func newTitleMemStore() *titleMemStore {
 func (s *titleMemStore) SetSessionTitle(_ context.Context, sessionID, title string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if title == "" {
-		delete(s.titles, sessionID)
-		return nil
-	}
+	// an empty title records a clear, mirroring the store's unset marker
 	s.titles[sessionID] = title
 	return nil
 }
@@ -50,6 +47,13 @@ func (s *titleMemStore) SessionTitles(context.Context) (map[string]string, error
 	return out, nil
 }
 
+func (s *titleMemStore) SessionTitle(_ context.Context, sessionID string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	title, ok := s.titles[sessionID]
+	return title, ok, nil
+}
+
 // flakyTitleStore fails reads while armed, simulating the failed start seed
 // that leaves a manager cache cold over rows its store still holds.
 type flakyTitleStore struct {
@@ -62,6 +66,13 @@ func (s *flakyTitleStore) SessionTitles(ctx context.Context) (map[string]string,
 		return nil, errors.New("read forced to fail")
 	}
 	return s.TitleStore.SessionTitles(ctx)
+}
+
+func (s *flakyTitleStore) SessionTitle(ctx context.Context, sessionID string) (string, bool, error) {
+	if s.fail.Load() {
+		return "", false, errors.New("read forced to fail")
+	}
+	return s.TitleStore.SessionTitle(ctx, sessionID)
 }
 
 // snapshot copies the store for direct assertions in tests.
@@ -166,6 +177,21 @@ func TestSetTitleIfUnset(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, wrote)
 		assert.Equal(t, "human rename", store.snapshot()["01A"])
+	})
+
+	t.Run("skips_cleared_session", func(t *testing.T) {
+		store := newTitleMemStore()
+		m := New(Options{Log: testLogger(), TitleStore: store})
+		require.NoError(t, m.SetTitle(t.Context(), "01A", "human rename"))
+		require.NoError(t, m.SetTitle(t.Context(), "01A", ""))
+
+		// a deliberate clear stays clear, the labeler never fills it back in
+		wrote, err := m.setTitleIfUnset(t.Context(), "01A", "auto label")
+		require.NoError(t, err)
+		assert.False(t, wrote)
+		titles := store.snapshot()
+		assert.Contains(t, titles, "01A") // the clear's marker row
+		assert.Empty(t, titles["01A"])
 	})
 
 	t.Run("read_error_skips_write", func(t *testing.T) {

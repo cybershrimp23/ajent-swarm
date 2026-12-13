@@ -45,20 +45,20 @@ func (m *Manager) maybeNameSession(a *sessionActor) {
 
 // maybeNameSessionFrom titles from an explicit start prompt, the path a queued
 // first prompt takes before its run starts. One attempt per session: an
-// existing stored title wins and a rename is never overwritten, even one
-// landing while the labeler runs. A one-shot is never titled.
+// existing stored title or clear wins, so a rename landing while the labeler
+// runs is never overwritten. A one-shot is never titled.
 func (m *Manager) maybeNameSessionFrom(a *sessionActor, prompt string) {
 	if m.bin == "" || m.noNaming || m.titleStore == nil || prompt == "" || a.oneshot.Load() {
 		return
 	}
 	m.mu.Lock()
 	_, tried := m.named[a.key.sessionID]
-	titled := m.titles[a.key.sessionID] != ""
+	_, touched := m.titles[a.key.sessionID] // a stored clear counts too
 	m.named[a.key.sessionID] = struct{}{}
 	sessionID := a.key.sessionID
 	m.mu.Unlock()
 
-	if tried || titled {
+	if tried || touched {
 		return
 	}
 
@@ -72,9 +72,10 @@ func (m *Manager) maybeNameSessionFrom(a *sessionActor, prompt string) {
 }
 
 // autoName runs the labeler and stores its answer as the session's display
-// title, unless one was set while it ran. The session's control connection is
-// never touched: ajent names stay clean for resume. The run rides the manager
-// context, so a stopping manager cancels it instead of waiting out its budget.
+// title, unless one was set or cleared while it ran. The session's control
+// connection is never touched: ajent names stay clean for resume. The run rides
+// the manager context, so a stopping manager cancels it instead of waiting out
+// its budget.
 func (m *Manager) autoName(sessionID, startPrompt string) error {
 	title, err := m.sessionTitleFor(m.ctx, startPrompt)
 	if err != nil {
@@ -85,7 +86,7 @@ func (m *Manager) autoName(sessionID, startPrompt string) error {
 		return fmt.Errorf("title not stored: %w", err)
 	}
 	if !wrote {
-		m.log.Debug("session titled meanwhile; label dropped", "session", sessionID)
+		m.log.Debug("session title changed meanwhile; label dropped", "session", sessionID)
 		return nil
 	}
 	m.log.Info("session titled from its first prompt", "session", sessionID, "title", title)

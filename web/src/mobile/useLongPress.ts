@@ -86,10 +86,17 @@ export function useLongPress(
     dragRef.current = drag
   })
 
+  // cancel stops a pending hold and releases the press's ownership, so an
+  // aborted gesture cannot be steered or ended by its pointer's later events
+  // and the next press starts clean.
   const cancel = () => {
     if (timer.current !== null) clearTimeout(timer.current)
     timer.current = null
     setPressed(false)
+    pointerId.current = -1
+    pressEl.current = null
+    detachScroll.current()
+    detachScroll.current = () => {}
   }
 
   // no timer, scroll blocker or click blocker outlives its hook

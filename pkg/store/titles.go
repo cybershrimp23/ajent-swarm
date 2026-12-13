@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -13,19 +14,13 @@ import (
 const maxTitleRunes = 120
 
 // SetSessionTitle writes one display title for a session, upserting by id. An
-// empty or whitespace-only title clears the row.
+// empty or whitespace-only title records a deliberate clear, so the auto-namer
+// never labels over it.
 func (s *Store) SetSessionTitle(ctx context.Context, sessionID, title string) error {
 	if strings.TrimSpace(sessionID) == "" {
 		return errors.New("session id must not be empty")
 	}
 	title = strings.TrimSpace(clipRunes(title, maxTitleRunes))
-	if title == "" {
-		_, err := s.db.ExecContext(ctx, `DELETE FROM session_titles WHERE session_id = ?`, sessionID)
-		if err != nil {
-			return fmt.Errorf("delete session title: %w", err)
-		}
-		return nil
-	}
 
 	const q = `INSERT INTO session_titles (session_id, title, updated_at) VALUES (?, ?, ?)
         ON CONFLICT(session_id) DO UPDATE SET title = excluded.title, updated_at = excluded.updated_at`
@@ -36,7 +31,7 @@ func (s *Store) SetSessionTitle(ctx context.Context, sessionID, title string) er
 }
 
 // SessionTitles returns every stored display title keyed by session id. A
-// missing table row simply means no title, the map is empty when none exist.
+// missing row means no title state, an empty value a deliberate clear.
 func (s *Store) SessionTitles(ctx context.Context) (map[string]string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT session_id, title FROM session_titles`)
 	if err != nil {
@@ -56,6 +51,20 @@ func (s *Store) SessionTitles(ctx context.Context) (map[string]string, error) {
 		return nil, fmt.Errorf("read session titles: %w", err)
 	}
 	return out, nil
+}
+
+// SessionTitle returns one stored display title. ok is false when the session
+// has no row, and true for a title and for an empty one, which records a clear
+// the auto-namer must respect.
+func (s *Store) SessionTitle(ctx context.Context, sessionID string) (title string, ok bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT title FROM session_titles WHERE session_id = ?`, sessionID).Scan(&title)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("read session title: %w", err)
+	}
+	return title, true, nil
 }
 
 // clipRunes bounds s to at most n runes.

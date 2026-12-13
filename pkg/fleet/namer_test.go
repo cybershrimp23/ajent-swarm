@@ -267,6 +267,33 @@ func TestNamer(t *testing.T) {
 		assert.Equal(t, "human rename", rows[0].Title)
 	})
 
+	t.Run("clear_during_run_wins", func(t *testing.T) {
+		store := newTitleMemStore()
+		bin, started, done, release := gatedNamerBin(t)
+		m, home := newTestFleetWithTitlesAndBin(t, store, bin, nil)
+
+		f := fleettest.New(t, home, fleettest.Options{SessionID: "01CLEARRACE0000001"})
+		f.WriteTranscript(t, adoptedTranscript(true)...)
+		f.WriteRegistry(t, os.Getpid(), time.Now())
+		waitForState(t, m, f.SessionID(), ChildOnline)
+
+		// the user renames then clears while the labeler sits mid-run: the
+		// empty row is the clear's marker, the label must not refill it
+		require.Eventually(t, func() bool { return started() == 1 }, 2*time.Second, testPoll)
+		require.NoError(t, m.SetTitle(t.Context(), f.SessionID(), "human rename"))
+		require.NoError(t, m.SetTitle(t.Context(), f.SessionID(), ""))
+		release()
+
+		require.Eventually(t, func() bool { return done() == 1 }, 2*time.Second, testPoll)
+		require.Never(t, func() bool {
+			return store.snapshot()[f.SessionID()] == "Fix login flow"
+		}, 300*time.Millisecond, testPoll)
+		titles := store.snapshot()
+		assert.Contains(t, titles, f.SessionID()) // the clear's marker row
+		assert.Empty(t, titles[f.SessionID()])
+		assert.Empty(t, m.titleFor(f.SessionID()))
+	})
+
 	t.Run("store_checked_at_write", func(t *testing.T) {
 		id := "01STORECHECK00000001"
 		store := newTitleMemStore()

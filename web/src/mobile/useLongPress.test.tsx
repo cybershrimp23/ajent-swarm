@@ -190,6 +190,29 @@ describe('useLongPress', () => {
     }
   })
 
+  it('releases ownership after a slop cancel', async () => {
+    vi.useFakeTimers()
+    try {
+      const onLongPress = vi.fn()
+      const { result } = renderHook(() => useLongPress(onLongPress))
+      act(() => {
+        result.current.onPointerDown(pointerEvent(true, 0, 0, 1))
+        // drifting past the slop aborts the press while the pointer stays down
+        result.current.onPointerMove(pointerEvent(true, 20, 4, 1))
+      })
+      await act(async () => {
+        // a new primary press starts fresh instead of reading as a foreign one
+        result.current.onPointerDown(pointerEvent(true, 5, 5, 2))
+        // the aborted pointer's own lift is noise to the new press
+        result.current.onPointerUp(pointerEvent(true, 20, 4, 1))
+        await vi.advanceTimersByTimeAsync(500)
+      })
+      expect(onLongPress).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('holds within the movement slop', async () => {
     vi.useFakeTimers()
     try {

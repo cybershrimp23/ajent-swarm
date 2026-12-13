@@ -143,8 +143,8 @@ func TestControlHandlers(t *testing.T) {
 		}
 		assert.True(t, titled)
 
-		// clearing and whitespace-only titles delete the row instead of storing
-		// blank labels, so labels fall back to names and paths everywhere
+		// clearing and whitespace-only titles record a deliberate clear, so labels
+		// fall back to names and paths everywhere and the namer never refills it
 		for _, body := range []string{"", "   "} {
 			code, _ = post[struct{}](h, "/api/sessions/"+f.SessionID()+"/title",
 				map[string]string{"title": body})
@@ -152,7 +152,7 @@ func TestControlHandlers(t *testing.T) {
 		}
 		titles, err = h.st.SessionTitles(t.Context())
 		require.NoError(t, err)
-		assert.Empty(t, titles)
+		assert.Equal(t, map[string]string{f.SessionID(): ""}, titles)
 
 		// an empty session id is a usage error, never a stored row
 		code, _ = post[struct{}](h, "/api/sessions/%20/title", map[string]string{"title": "x"})

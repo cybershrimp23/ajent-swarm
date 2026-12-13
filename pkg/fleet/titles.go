@@ -22,6 +22,7 @@ var ErrNoTitleStore = errors.New("no session title store configured")
 type TitleStore interface {
 	SetSessionTitle(ctx context.Context, sessionID, title string) error
 	SessionTitles(ctx context.Context) (map[string]string, error)
+	SessionTitle(ctx context.Context, sessionID string) (string, bool, error)
 }
 
 // maxTitleRunes bounds one display title at the fleet boundary, the store
@@ -75,8 +76,8 @@ func (m *Manager) SetTitle(ctx context.Context, sessionID, title string) error {
 }
 
 // setTitleIfUnset stores one auto label only while the session still has no
-// display title, so a rename landing during the namer's run wins. It reports
-// whether the label was stored.
+// display title, so a rename or a clear landing during the namer's run wins. It
+// reports whether the label was stored.
 func (m *Manager) setTitleIfUnset(ctx context.Context, sessionID, title string) (bool, error) {
 	if m.titleStore == nil {
 		return false, ErrNoTitleStore
@@ -88,13 +89,13 @@ func (m *Manager) setTitleIfUnset(ctx context.Context, sessionID, title string) 
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeWriteWait)
 	defer cancel()
 
-	// stored titles stay authoritative: a failed start seed leaves the cache
-	// cold over surviving rows
-	stored, err := m.titleStore.SessionTitles(wctx)
+	// the stored row is authoritative: a failed start seed leaves the cache
+	// cold over surviving rows, and an empty row is a deliberate clear
+	_, touched, err := m.titleStore.SessionTitle(wctx, sessionID)
 	if err != nil {
-		return false, fmt.Errorf("read session titles: %w", err)
+		return false, fmt.Errorf("read session title: %w", err)
 	}
-	if _, ok := stored[sessionID]; ok { // a rename landed during the namer's run
+	if touched {
 		return false, nil
 	}
 	if err := m.writeStoredTitle(wctx, sessionID, title); err != nil {
@@ -104,8 +105,9 @@ func (m *Manager) setTitleIfUnset(ctx context.Context, sessionID, title string) 
 }
 
 // writeStoredTitle writes one display title through to the store and cache.
-// An empty title clears it. titlesWriteMu must be held: the check that chose
-// this write read the same serialized state.
+// An empty title records a clear, kept in the cache so the namer reads the
+// session as touched. titlesWriteMu must be held: the check that chose this
+// write read the same serialized state.
 func (m *Manager) writeStoredTitle(wctx context.Context, sessionID, title string) error {
 	title = clipRunes(title, maxTitleRunes)
 	if err := m.titleStore.SetSessionTitle(wctx, sessionID, title); err != nil {
@@ -113,10 +115,6 @@ func (m *Manager) writeStoredTitle(wctx context.Context, sessionID, title string
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if title == "" {
-		delete(m.titles, sessionID)
-	} else {
-		m.titles[sessionID] = title
-	}
+	m.titles[sessionID] = title
 	return nil
 }
