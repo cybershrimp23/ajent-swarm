@@ -254,9 +254,12 @@ func (m *Manager) ownedInstance(inst ctl.Instance) bool {
 		return true
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	cp, ok := m.children[inst.PID]
-	return ok && cp.rec.ExitedAt.IsZero()
+	cp := m.children[inst.PID]
+	m.mu.Unlock()
+	// the seat is claimed only for a process swarm provably spawned, never
+	// for one that merely inherited a dead child's pid
+	_, ok := m.liveChild(cp)
+	return ok
 }
 
 // Start begins watching the registry until Stop.

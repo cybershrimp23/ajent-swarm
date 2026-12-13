@@ -376,8 +376,9 @@ func (m *Manager) stopSession(ctx context.Context, sessionID string) error {
 	pid := 0
 	m.mu.Lock()
 	cp := m.childBySession[sessionID]
-	// trust a recorded exit only with the pid gone, a live actor is a new resume
-	if cp != nil && !cp.rec.ExitedAt.IsZero() && pidGone(cp.rec.PID) {
+	// a recorded exit ends the child's story: the pid may answer for a process
+	// that merely reused it, so the row is never a signal target
+	if cp != nil && !cp.rec.ExitedAt.IsZero() {
 		if a == nil {
 			m.mu.Unlock()
 			return nil
@@ -427,27 +428,69 @@ func (m *Manager) stopSession(ctx context.Context, sessionID string) error {
 			" so no signal was sent", sessionID, stopLine)
 	}
 
+	// the child may have died since its row was read and its pid been reused:
+	// no signal may reach whatever holds the pid now
+	if _, ok := m.liveChild(cp); !ok {
+		m.log.Info("stop: pid no longer names the child, no signal sent",
+			"session", sessionID, "pid", pid)
+		m.markStopped(cp, "gone")
+		return nil
+	}
+
 	grace := time.Duration(0) // no /exit landed: signals take over at once
 	if exited {
 		grace = m.exitGrace
 	}
 	if m.awaitEnded(a, cp, pid, grace) {
-		m.markStopped(cp)
+		m.markStopped(cp, "stopped by swarm")
 		return nil
 	}
-	m.log.Info("stop: sending SIGTERM", "session", sessionID, "pid", pid)
-	_ = signalGroup(pid, syscall.SIGTERM)
+	if !m.signalChild(cp, syscall.SIGTERM) {
+		return nil
+	}
 	if m.awaitEnded(a, cp, pid, m.termGrace) {
-		m.markStopped(cp)
+		m.markStopped(cp, "stopped by swarm")
 		return nil
 	}
-	m.log.Info("stop: sending SIGKILL", "session", sessionID, "pid", pid)
-	_ = signalGroup(pid, syscall.SIGKILL)
+	if !m.signalChild(cp, syscall.SIGKILL) {
+		return nil
+	}
 	if m.awaitEnded(a, cp, pid, killGrace) {
-		m.markStopped(cp)
+		m.markStopped(cp, "stopped by swarm")
 		return nil
 	}
 	return fmt.Errorf("child %d outlived SIGKILL", pid)
+}
+
+// liveChild returns cp's record and whether it still names a process swarm
+// spawned: no exit recorded, and a pid whose kernel start time agrees with the
+// record's spawn stamp. A missing row, a recorded exit or a reused pid answer
+// false, so none can take a signal.
+func (m *Manager) liveChild(cp *childProc) (ChildRecord, bool) {
+	if cp == nil {
+		return ChildRecord{}, false
+	}
+	m.mu.Lock()
+	rec := cp.rec
+	m.mu.Unlock()
+	return rec, rec.ExitedAt.IsZero() && stillOurs(rec.PID, rec.StartedAt)
+}
+
+// signalChild sends sig to the child's process group while its record still
+// names a process swarm spawned, and reports whether it did. A recorded exit or
+// a pid inherited by another process settles the row as gone instead, so no
+// signal can reach a stranger.
+func (m *Manager) signalChild(cp *childProc, sig syscall.Signal) bool {
+	rec, ok := m.liveChild(cp)
+	if !ok {
+		m.log.Info("stop: pid no longer names the child, no signal sent",
+			"session", rec.SessionID, "pid", rec.PID)
+		m.markStopped(cp, "gone")
+		return false
+	}
+	m.log.Info("stop: signaling", "session", rec.SessionID, "pid", rec.PID, "signal", sig.String())
+	_ = signalGroup(rec.PID, sig)
+	return true
 }
 
 // awaitEnded polls for the end of a session: a reaped child, an actor that
@@ -474,7 +517,7 @@ func (m *Manager) awaitEnded(a *sessionActor, cp *childProc, pid int, within tim
 // markStopped records the exit of an adopted child, whose process swarm
 // cannot wait on, dropping the row instead when its actor proves the run
 // empty. Spawned children record their own exit in reapChild.
-func (m *Manager) markStopped(cp *childProc) {
+func (m *Manager) markStopped(cp *childProc, note string) {
 	if !cp.adopted {
 		return
 	}
@@ -484,7 +527,7 @@ func (m *Manager) markStopped(cp *childProc) {
 		return
 	}
 	cp.rec.ExitedAt = time.Now()
-	cp.rec.ExitNote = "stopped by swarm"
+	cp.rec.ExitNote = note
 	rec := cp.rec
 	m.mu.Unlock()
 	m.settleChild(cp, rec)
@@ -507,11 +550,16 @@ func (m *Manager) adopt(ctx context.Context) {
 		swarm := rec.spawnedBy() == SpawnedBySwarm
 		running := rec.ExitedAt.IsZero()
 		if running {
-			if pidGone(rec.PID) {
+			// a swarm row must prove the pid is still the process it spawned,
+			// an external row only needs a live pid: it is never signaled
+			running = !pidGone(rec.PID)
+			if swarm {
+				running = stillOurs(rec.PID, rec.StartedAt)
+			}
+			if !running {
 				rec.ExitedAt = time.Now()
 				rec.ExitNote = "not running when the service started"
 				rec.LogTail = readTail(rec.LogPath, tailLimit)
-				running = false
 				m.persistChild(rec)
 				m.log.Info("child lost across restart", "pid", rec.PID, "session", rec.SessionID)
 			} else if swarm {
@@ -549,8 +597,10 @@ func (m *Manager) reconcileAdopted() {
 	}, bulk.MapValuesSlice(m.children))
 	m.mu.Unlock()
 
-	// the pid probe can block, so it stays outside the lock
-	lost := bulk.SliceFilter(func(cp *childProc) bool { return pidGone(cp.rec.PID) }, candidates)
+	// the start-time probe can block, so it stays outside the lock
+	lost := bulk.SliceFilter(func(cp *childProc) bool {
+		return !stillOurs(cp.rec.PID, cp.rec.StartedAt)
+	}, candidates)
 
 	for _, cp := range lost {
 		m.mu.Lock()
@@ -579,23 +629,36 @@ func (m *Manager) reconcileAdopted() {
 // asked the service to take its children down on exit.
 func (m *Manager) killChildren() {
 	m.mu.Lock()
-	targets := bulk.SliceFilterInPlace(func(pid int) bool {
-		return m.children[pid].rec.ExitedAt.IsZero()
-	}, bulk.MapKeysSlice(m.children))
+	running := bulk.SliceFilter(func(cp *childProc) bool { return cp.rec.ExitedAt.IsZero() },
+		bulk.MapValuesSlice(m.children))
 	m.mu.Unlock()
-	if len(targets) == 0 {
+	// the start-time probe can block, so it stays outside the lock
+	pids := m.signalLive(running, syscall.SIGTERM)
+	if len(pids) == 0 {
 		return
 	}
-	m.log.Info("terminating children on shutdown", "count", len(targets))
-	for _, pid := range targets {
-		_ = signalGroup(pid, syscall.SIGTERM)
+	m.log.Info("terminating children on shutdown", "count", len(pids))
+	if !pidsGone(pids, m.termGrace) {
+		m.signalLive(running, syscall.SIGKILL) // a pid may have been reused meanwhile
+		pidsGone(pids, killGrace)
 	}
-	if !pidsGone(targets, m.termGrace) {
-		for _, pid := range targets {
-			_ = signalGroup(pid, syscall.SIGKILL)
+}
+
+// signalLive sends sig to every child's process group whose record still
+// names a process swarm spawned, and returns the pids it signaled. A recorded
+// exit or a reused pid skips the child, so no signal reaches a stranger.
+func (m *Manager) signalLive(cps []*childProc, sig syscall.Signal) []int {
+	var pids []int
+	for _, cp := range cps {
+		rec, ok := m.liveChild(cp)
+		if !ok {
+			continue
 		}
-		pidsGone(targets, killGrace)
+		if signalGroup(rec.PID, sig) == nil {
+			pids = append(pids, rec.PID)
+		}
 	}
+	return pids
 }
 
 // pidsGone waits until every pid stops answering, bounded.

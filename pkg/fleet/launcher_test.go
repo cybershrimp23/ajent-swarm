@@ -800,7 +800,7 @@ func TestLauncher(t *testing.T) {
 		_, err = cs.CreateChild(ctx, ChildRecord{
 			PID: os.Getpid(), SessionID: liveID, Workspace: ws,
 			Argv: "--serve --session daily", LogPath: filepath.Join(home, "children", "live.log"),
-			StartedAt: time.Now().Add(-time.Hour),
+			StartedAt: liveStart(t, os.Getpid()),
 		})
 		require.NoError(t, err)
 
@@ -1054,6 +1054,270 @@ func TestStopAlreadyExited(t *testing.T) {
 	f.Exit("done")
 	waitForState(t, m, f.SessionID(), ChildExited)
 	require.NoError(t, m.StopSession(t.Context(), f.SessionID()))
+}
+
+// strangerProcess spawns a sleep process in its own process group, standing in
+// for whatever process inherited a dead child's pid. Group signals must never
+// reach it, so callers assert it outlived the stop.
+func strangerProcess(t *testing.T) int {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "sleep", "300")
+	cmd.SysProcAttr = procAttrs()
+	require.NoError(t, cmd.Start())
+	waited := make(chan struct{})
+	go func() {
+		_, _ = cmd.Process.Wait()
+		close(waited)
+	}()
+	t.Cleanup(func() {
+		_ = signalGroup(cmd.Process.Pid, syscall.SIGKILL)
+		<-waited
+	})
+	return cmd.Process.Pid
+}
+
+// seedChild installs one adopted child row the way a restart finds it.
+func seedChild(m *Manager, rec ChildRecord) *childProc {
+	cp := &childProc{rec: rec, adopted: true, exit: make(chan struct{})}
+	m.mu.Lock()
+	m.children[rec.PID] = cp
+	m.childBySession[rec.SessionID] = cp
+	m.mu.Unlock()
+	return cp
+}
+
+func TestStopSession(t *testing.T) {
+	// no store or discovery: the rows below are seeded by hand, the way a
+	// restart finds them
+	newManager := func(t *testing.T) *Manager {
+		t.Helper()
+		m := New(Options{
+			Log:          testLogger(),
+			PollInterval: time.Hour,
+			Discover:     func() ([]ctl.Instance, error) { return nil, nil },
+		})
+		m.Start(t.Context())
+		t.Cleanup(m.Stop)
+		return m
+	}
+
+	t.Run("exited_row_never_signals", func(t *testing.T) {
+		m := newManager(t)
+		pid := strangerProcess(t)
+		seedChild(m, ChildRecord{
+			PID: pid, SessionID: "01STOPEXITREUSE01", Workspace: "/w",
+			StartedAt: time.Now().Add(-time.Hour),
+			ExitedAt:  time.Now().Add(-time.Minute),
+		})
+
+		require.NoError(t, m.StopSession(t.Context(), "01STOPEXITREUSE01"))
+		assert.False(t, pidGone(pid))
+	})
+
+	t.Run("reused_pid_never_signals", func(t *testing.T) {
+		m := newManager(t)
+		pid := strangerProcess(t)
+		cp := seedChild(m, ChildRecord{
+			PID: pid, SessionID: "01STOPRUNREUSE001", Workspace: "/w",
+			StartedAt: time.Now().Add(-time.Hour),
+		})
+
+		require.NoError(t, m.StopSession(t.Context(), "01STOPRUNREUSE001"))
+		assert.False(t, pidGone(pid))
+
+		// the row settles as gone: its process died long before the stop
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		assert.Equal(t, "gone", cp.rec.ExitNote)
+	})
+
+	t.Run("exited_row_leaves_actor_alone", func(t *testing.T) {
+		home := testutil.IsolateHome(t)
+		m := New(Options{
+			Log: testLogger(), PollInterval: testPoll,
+			BackoffBase: testBackoff, BackoffMax: testBackoffHi,
+			ExitGrace: 40 * time.Millisecond, TermGrace: 40 * time.Millisecond,
+		})
+		m.Start(t.Context())
+		t.Cleanup(m.Stop)
+
+		const sid = "01STOPEXITLIVE001"
+		pid := strangerProcess(t)
+		seedChild(m, ChildRecord{
+			PID: pid, SessionID: sid, Workspace: "/w",
+			StartedAt: time.Now().Add(-time.Hour),
+			ExitedAt:  time.Now().Add(-time.Minute),
+		})
+
+		// a session still registered under that pid, serving nothing: its
+		// actor cannot connect, so only the child path could end it
+		rec, err := json.Marshal(ctl.Instance{
+			SessionID: sid, Workspace: "/w", PID: pid,
+			Token: "steadtok", Socket: filepath.Join(home, "control", sid, "missing.sock"),
+		})
+		require.NoError(t, err)
+		dir := filepath.Join(home, "control", sid)
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "steadtok.json"), rec, 0o600))
+		require.Eventually(t, func() bool { return m.route(sid) != nil }, 3*time.Second, testPoll)
+
+		// the exited row is no swarm child, so the stop refuses rather than
+		// answer a stranger's silence with a signal
+		require.Error(t, m.StopSession(t.Context(), sid))
+		assert.False(t, pidGone(pid))
+	})
+}
+
+func TestSignalChild(t *testing.T) {
+	skipWithoutProcStart(t)
+	t.Parallel()
+
+	t.Run("signals_spawned_child", func(t *testing.T) {
+		m := New(Options{Log: testLogger()})
+		pid := strangerProcess(t)
+		cp := seedChild(m, ChildRecord{
+			PID: pid, SessionID: "01SIGOWN0000000001", StartedAt: liveStart(t, pid),
+		})
+
+		require.True(t, m.signalChild(cp, syscall.SIGTERM))
+		assert.Eventually(t, func() bool { return pidGone(pid) }, 3*time.Second, testPoll)
+	})
+
+	t.Run("refuses_reused_pid", func(t *testing.T) {
+		m := New(Options{Log: testLogger()})
+		pid := strangerProcess(t)
+		cp := seedChild(m, ChildRecord{
+			PID: pid, SessionID: "01SIGREUSE000000001", StartedAt: time.Now().Add(-time.Hour),
+		})
+
+		assert.False(t, m.signalChild(cp, syscall.SIGTERM))
+		assert.False(t, pidGone(pid))
+		assert.Equal(t, "gone", cp.rec.ExitNote)
+	})
+
+	t.Run("refuses_exited_row", func(t *testing.T) {
+		m := New(Options{Log: testLogger()})
+		pid := strangerProcess(t)
+		// the pid still answers for a process matching the stamp, but the
+		// recorded exit ends the row as a signal target regardless
+		cp := seedChild(m, ChildRecord{
+			PID: pid, SessionID: "01SIGEXIT0000000001", StartedAt: liveStart(t, pid),
+			ExitedAt: time.Now().Add(-time.Minute),
+		})
+
+		assert.False(t, m.signalChild(cp, syscall.SIGTERM))
+		assert.False(t, pidGone(pid))
+	})
+}
+
+func TestKillChildren(t *testing.T) {
+	skipWithoutProcStart(t)
+	env := newLaunchEnv(t, true) // the shutdown flag takes children down
+
+	// a real termproof child beside a stale row whose pid a stranger inherited:
+	// the KILL escalation must re-check identities too
+	const sid = "01KILLCHILD0000001"
+	t.Setenv("STUB_CHILD_MODE", "termproof")
+	t.Setenv("STUB_ARMED_FILE", filepath.Join(env.home, "armed"))
+	setStubRecord(t, env.home, sid)
+	res, err := env.m.Launch(t.Context(), LaunchRequest{Workspace: launchWorkspace(t, env.home)})
+	require.NoError(t, err)
+
+	stranger := strangerProcess(t)
+	seedChild(env.m, ChildRecord{
+		PID: stranger, SessionID: "01KILLREUSE0000001", StartedAt: time.Now().Add(-time.Hour),
+	})
+
+	env.m.killChildren()
+
+	require.Eventually(t, func() bool { return pidGone(res.PID) }, 3*time.Second, testPoll)
+	assert.False(t, pidGone(stranger))
+}
+
+func TestAdopt(t *testing.T) {
+	skipWithoutProcStart(t)
+
+	newManager := func(t *testing.T, home string, cs *fakeChildStore) *Manager {
+		t.Helper()
+		m := New(Options{
+			Log:          testLogger(),
+			PollInterval: testPoll,
+			BackoffBase:  testBackoff,
+			BackoffMax:   testBackoffHi,
+			AjentBin:     writeStubBin(t, home),
+			ChildrenDir:  filepath.Join(home, "children"),
+			ChildStore:   cs,
+		})
+		m.Start(t.Context()) // adopt runs before the watch starts
+		t.Cleanup(m.Stop)
+		return m
+	}
+
+	t.Run("reused_pid_stays_unowned", func(t *testing.T) {
+		home := testutil.IsolateHome(t)
+		cs := newFakeChildStore()
+		const sid = "01ADOPTREUSE000001"
+		// the pid was recycled since this row was written: the live process
+		// started long after the recorded spawn
+		_, err := cs.CreateChild(t.Context(), ChildRecord{
+			PID: os.Getpid(), SessionID: sid, Workspace: "/w", Argv: "--serve",
+			StartedAt: time.Now().Add(-time.Hour),
+		})
+		require.NoError(t, err)
+
+		m := newManager(t, home, cs)
+
+		rec, ok := cs.byPID(os.Getpid())
+		require.True(t, ok)
+		assert.False(t, rec.ExitedAt.IsZero())
+		assert.Equal(t, "not running when the service started", rec.ExitNote)
+		assert.False(t, m.ownedInstance(ctl.Instance{PID: os.Getpid(), SessionID: sid}))
+
+		// end to end: the instance serving under that pid keeps its seat
+		stub := fleettest.New(t, home, fleettest.Options{SessionID: sid, PID: os.Getpid()})
+		stub.WriteRegistry(t, os.Getpid(), time.Now())
+		waitForState(t, m, sid, ChildOnline)
+		assert.Empty(t, stub.SeatHolder())
+	})
+
+	t.Run("own_child_stays_owned", func(t *testing.T) {
+		home := testutil.IsolateHome(t)
+		cs := newFakeChildStore()
+		const sid = "01ADOPTOWN00000001"
+		_, err := cs.CreateChild(t.Context(), ChildRecord{
+			PID: os.Getpid(), SessionID: sid, Workspace: "/w", Argv: "--serve",
+			StartedAt: liveStart(t, os.Getpid()),
+		})
+		require.NoError(t, err)
+
+		m := newManager(t, home, cs)
+
+		assert.True(t, m.ownedInstance(ctl.Instance{PID: os.Getpid(), SessionID: sid}))
+
+		stub := fleettest.New(t, home, fleettest.Options{SessionID: sid, PID: os.Getpid()})
+		stub.WriteRegistry(t, os.Getpid(), time.Now())
+		waitForState(t, m, sid, ChildOnline)
+		assert.Equal(t, holderName, stub.SeatHolder())
+	})
+}
+
+func TestReconcileAdopted(t *testing.T) {
+	skipWithoutProcStart(t)
+	t.Parallel()
+
+	m := New(Options{Log: testLogger()})
+	pid := strangerProcess(t)
+	// an adopted row whose child died and whose pid another process took
+	cp := seedChild(m, ChildRecord{
+		PID: pid, SessionID: "01RECONCILEREUSE1", StartedAt: time.Now().Add(-time.Hour),
+	})
+
+	m.reconcileAdopted()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	assert.Equal(t, "gone", cp.rec.ExitNote)
+	assert.False(t, pidGone(pid))
 }
 
 func TestDropChild(t *testing.T) {
