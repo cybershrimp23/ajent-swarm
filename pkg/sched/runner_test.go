@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,14 +21,22 @@ import (
 	"github.com/jentfoo/ajent-swarm/pkg/store"
 	"github.com/jentfoo/ajent-swarm/pkg/testutil"
 	"github.com/jentfoo/ajent/pkg/ctl"
+	"github.com/jentfoo/ajent/pkg/llm"
+	"github.com/jentfoo/ajent/pkg/session"
 )
 
-// landingFrame is the committed entry a prompt's queueIds ride.
+// scriptSeq stamps every scripted event with a rising seq, so a script never
+// trips the watermark gate by accident.
+var scriptSeq atomic.Uint64
+
+// landingEntry is the committed message entry a prompt's queueIds ride.
+func landingEntry(pid string) ctl.Entry {
+	return ctl.Entry{ID: "e1", Type: "message",
+		Data: json.RawMessage(`{"queueIds":["` + pid + `"]}`)}
+}
+
 func landingFrame(pid string) []byte {
-	return eventFrame(ctl.EventEntryAppend, ctl.EntryData{
-		Entry: ctl.Entry{ID: "e1", Type: "message",
-			Data: json.RawMessage(`{"queueIds":["` + pid + `"]}`)},
-	})
+	return eventFrame(ctl.EventEntryAppend, ctl.EntryData{Entry: landingEntry(pid)})
 }
 
 func idleFrame() []byte {
@@ -55,19 +64,35 @@ func exitFrame(reason string) []byte {
 	return eventFrame(ctl.EventSessionExit, ctl.SessionExitData{Reason: reason})
 }
 
-// initFrame is the subscribe greeting beside its committed entry tail.
-func initFrame(entries ...ctl.Entry) []byte {
-	f := fleet.InitFrame{Type: fleet.FrameInit, SessionID: "01RUNFAKESESSION00",
-		State: fleet.SessionState{}, Entries: entries}
-	return mustJSON(f)
+// eventFrame builds one event frame at the next scripted seq.
+func eventFrame(name string, data any) []byte {
+	return eventFrameSeq(scriptSeq.Add(1), name, data)
 }
 
-func eventFrame(name string, data any) []byte {
+// eventFrameSeq builds one event frame at an explicit seq, for watermark tests.
+func eventFrameSeq(seq uint64, name string, data any) []byte {
 	return mustJSON(fleet.EventFrame{
 		Type:      fleet.FrameEvent,
 		SessionID: "01RUNFAKESESSION00",
-		Event:     ctl.NewEvent(name, 1, data),
+		Event:     ctl.NewEvent(name, seq, data),
 	})
+}
+
+// childFrame is one swarm lifecycle transition for the scripted session.
+func childFrame(state string) []byte {
+	return mustJSON(fleet.ChildFrame{Type: fleet.FrameChild,
+		SessionID: "01RUNFAKESESSION00", State: state})
+}
+
+// initFrame is the subscribe greeting beside its committed entry tail.
+func initFrame(entries ...ctl.Entry) []byte {
+	return initWith(ctl.State{}, entries...)
+}
+
+// initWith is one init greeting carrying the given snapshot beside its tail.
+func initWith(state ctl.State, entries ...ctl.Entry) []byte {
+	return mustJSON(fleet.InitFrame{Type: fleet.FrameInit, SessionID: "01RUNFAKESESSION00",
+		State: fleet.SessionState{State: state}, Entries: entries})
 }
 
 // seedRun records one live run row to watch, returning it.
@@ -90,13 +115,37 @@ func (h *testHarness) seedRun(jobID int64) store.Run {
 // scriptWatcher plays one scripted frame sequence into awaitSettled.
 func (h *testHarness) scriptWatcher(run store.Run, j store.Job, frames ...[]byte) (string, string) {
 	h.t.Helper()
-	in := make(chan []byte, len(frames)+1)
+	return h.scriptResync(run, j, nil, frames...)
+}
+
+// scriptResync plays one scripted frame sequence into awaitSettled. Every
+// resync request the watcher raises runs onResync, which feeds the frames the
+// answering init carries, a few at most so the channel never fills.
+func (h *testHarness) scriptResync(run store.Run, j store.Job,
+	onResync func(in chan<- []byte), frames ...[]byte) (string, string) {
+	h.t.Helper()
+	in := make(chan []byte, len(frames)+8)
 	for _, f := range frames {
 		in <- f
 	}
-	close(in)
-	status := h.sched.awaitSettled(run, j, in)
-	return status.status, status.err
+
+	resync := make(chan struct{}, 1)
+	quit := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-resync:
+				if onResync != nil {
+					onResync(in)
+				}
+			case <-quit:
+				return
+			}
+		}
+	}()
+	o := h.sched.awaitSettled(run, j, in, resync)
+	close(quit)
+	return o.status, o.err
 }
 
 // shrinkTimeout scales configured minutes down so tests arm real budgets in
@@ -106,6 +155,16 @@ func shrinkTimeout(t *testing.T) {
 	old := timeoutUnit
 	timeoutUnit = time.Millisecond
 	t.Cleanup(func() { timeoutUnit = old })
+}
+
+// watchJob arms one bounded watch: with the unit shrunk, its budget is a few
+// milliseconds, so a regression reads as a timeout instead of a hang.
+func watchJob(t *testing.T) store.Job {
+	t.Helper()
+	shrinkTimeout(t)
+	j := sampleJob(store.ScheduleOnce)
+	j.TimeoutMinutes = 30
+	return j
 }
 
 func TestRunBudget(t *testing.T) {
@@ -169,8 +228,7 @@ func TestRunner(t *testing.T) {
 
 		// a re-subscribe greets with an init whose tail already holds the landing
 		status, _ := h.scriptWatcher(run, j,
-			initFrame(ctl.Entry{ID: "e1", Type: "message",
-				Data: json.RawMessage(`{"queueIds":["` + pendingID(run) + `"]}`)}),
+			initFrame(landingEntry(pendingID(run))),
 			idleFrame(),
 		)
 		assert.Equal(t, store.RunOK, status)
@@ -184,13 +242,119 @@ func TestRunner(t *testing.T) {
 		// the subscription attached after both facts happened: a submit whose
 		// landing and idle were applied to the view before any subscriber sat
 		// down arrives as one init carrying them together, with no event after
-		f := fleet.InitFrame{Type: fleet.FrameInit, SessionID: "01RUNFAKESESSION00",
-			State: fleet.SessionState{State: ctl.State{Idle: true}},
-			Entries: []ctl.Entry{{ID: "e1", Type: "message",
-				Data: json.RawMessage(`{"queueIds":["` + pendingID(run) + `"]}`)}}}
-		status, note := h.scriptWatcher(run, j, mustJSON(f))
+		status, note := h.scriptWatcher(run, j,
+			initWith(ctl.State{Idle: true}, landingEntry(pendingID(run))))
 		assert.Equal(t, store.RunOK, status)
 		assert.Empty(t, note)
+	})
+
+	t.Run("resyncs_after_reconnect", func(t *testing.T) {
+		j := watchJob(t)
+		h := newHarness(t, nil)
+		run := h.seedRun(h.addJob("watch", nil))
+
+		// the landing and the final idle both committed while the link was down.
+		// A redial greets a held subscription with nothing, so the watcher's own
+		// resync is what lands the run instead of hanging on an idle session
+		status, note := h.scriptResync(run, j, func(in chan<- []byte) {
+			in <- initWith(ctl.State{Idle: true}, landingEntry(pendingID(run)))
+		},
+			initFrame(),
+			childFrame(fleet.ChildReconnecting),
+			childFrame(fleet.ChildOnline),
+		)
+		assert.Equal(t, store.RunOK, status)
+		assert.Empty(t, note)
+	})
+
+	t.Run("counts_dialog_opened_in_gap", func(t *testing.T) {
+		j := watchJob(t)
+		h := newHarness(t, nil)
+		run := h.seedRun(h.addJob("watch", nil))
+		dlg := ctl.InteractionPendingData{ID: 9, Kind: "confirm", Prompt: "allow?"}
+
+		// a permission dialog opened while the link was down. Uncounted, the
+		// idle after the redial would settle the run and tear the session down
+		// over the open dialog
+		status, note := h.scriptResync(run, j, func(in chan<- []byte) {
+			in <- initWith(ctl.State{Interactions: []ctl.InteractionPendingData{dlg}},
+				landingEntry(pendingID(run)))
+			in <- idleFrame()
+		},
+			initFrame(),
+			landingFrame(pendingID(run)),
+			childFrame(fleet.ChildReconnecting),
+			childFrame(fleet.ChildOnline),
+		)
+		assert.Equal(t, store.RunTimeout, status)
+		assert.Contains(t, note, "open dialog")
+
+		row, err := h.store.RunByID(t.Context(), run.ID)
+		require.NoError(t, err)
+		assert.Equal(t, store.RunAwaitingInput, row.Status)
+	})
+
+	t.Run("init_clears_stale_idle", func(t *testing.T) {
+		j := watchJob(t)
+		h := newHarness(t, nil)
+		run := h.seedRun(h.addJob("watch", nil))
+
+		// idle after landing, parked at a dialog the user answered during the
+		// gap. The resync's snapshot shows the turn resumed: a stale idle must
+		// not settle the run over it, so the run stays open until its timeout
+		status, _ := h.scriptResync(run, j, func(in chan<- []byte) {
+			in <- initWith(ctl.State{Idle: false}, landingEntry(pendingID(run)))
+		},
+			initFrame(),
+			landingFrame(pendingID(run)),
+			dialogFrame(9),
+			idleFrame(),
+			childFrame(fleet.ChildReconnecting),
+			childFrame(fleet.ChildOnline),
+		)
+		assert.Equal(t, store.RunTimeout, status)
+
+		// the closed dialog flipped the row back to running on the way
+		row, err := h.store.RunByID(t.Context(), run.ID)
+		require.NoError(t, err)
+		assert.Equal(t, store.RunRunning, row.Status)
+	})
+
+	t.Run("init_resets_watermark", func(t *testing.T) {
+		j := watchJob(t)
+		h := newHarness(t, nil)
+		run := h.seedRun(h.addJob("watch", nil))
+
+		// a replacement instance renumbers seq from one: the init the migrated
+		// subscription greets with must let its low seqs through
+		status, _ := h.scriptWatcher(run, j,
+			eventFrameSeq(40, ctl.EventEntryAppend,
+				ctl.EntryData{Entry: landingEntry(pendingID(run))}),
+			childFrame(fleet.ChildGone),
+			initFrame(landingEntry(pendingID(run))),
+			eventFrameSeq(1, ctl.EventIdle, ctl.IdleData{Idle: true}),
+		)
+		assert.Equal(t, store.RunOK, status)
+	})
+
+	t.Run("replayed_event_drops", func(t *testing.T) {
+		j := watchJob(t)
+		h := newHarness(t, nil)
+		run := h.seedRun(h.addJob("watch", nil))
+		dlg := ctl.InteractionPendingData{ID: 9, Kind: "confirm", Prompt: "allow?"}
+
+		// the pending arrives twice at one seq: counted twice, the settle would
+		// leave a phantom dialog open and the run would never settle
+		status, _ := h.scriptWatcher(run, j,
+			initFrame(),
+			eventFrameSeq(1, ctl.EventEntryAppend,
+				ctl.EntryData{Entry: landingEntry(pendingID(run))}),
+			eventFrameSeq(2, ctl.EventInteractionPending, dlg),
+			eventFrameSeq(2, ctl.EventInteractionPending, dlg),
+			eventFrameSeq(3, ctl.EventInteractionSettled, ctl.InteractionSettledData{ID: 9}),
+			eventFrameSeq(4, ctl.EventIdle, ctl.IdleData{Idle: true}),
+		)
+		assert.Equal(t, store.RunOK, status)
 	})
 
 	t.Run("fails_on_prompt_drop", func(t *testing.T) {
@@ -228,10 +392,8 @@ func TestRunner(t *testing.T) {
 	})
 
 	t.Run("ignores_unrelated_traffic", func(t *testing.T) {
-		shrinkTimeout(t)
+		j := watchJob(t)
 		h := newHarness(t, nil)
-		j := sampleJob(store.ScheduleOnce)
-		j.TimeoutMinutes = 30 // a real budget in shrunken milliseconds
 		run := h.seedRun(h.addJob("watch", nil))
 
 		// other prompts' landings and garbage frames never conclude our run
@@ -245,10 +407,8 @@ func TestRunner(t *testing.T) {
 	})
 
 	t.Run("fails_when_submit_never_lands", func(t *testing.T) {
-		shrinkTimeout(t)
+		j := watchJob(t)
 		h := newHarness(t, nil)
-		j := sampleJob(store.ScheduleOnce)
-		j.TimeoutMinutes = 50 // a real budget in shrunken milliseconds
 		run := h.seedRun(h.addJob("watch", nil))
 
 		// the queue holds our row uncommitted: no landing ever commits
@@ -272,7 +432,7 @@ func TestRunner(t *testing.T) {
 
 		frames := make(chan []byte) // no traffic: only shutdown may conclude it
 		done := make(chan outcome, 1)
-		go func() { done <- h.sched.awaitSettled(run, j, frames) }()
+		go func() { done <- h.sched.awaitSettled(run, j, frames, make(chan struct{}, 1)) }()
 		h.sched.Stop()
 
 		var o outcome
@@ -517,10 +677,7 @@ func TestRunner(t *testing.T) {
 		env, _ := newE2ESched(t, nil)
 
 		env.onSubmit("review the diff", func(pendingID string) {
-			env.stub.Broadcast(ctl.EventEntryAppend, ctl.EntryData{
-				Entry: ctl.Entry{ID: "e1", Type: "message",
-					Data: json.RawMessage(`{"queueIds":["` + pendingID + `"]}`)},
-			})
+			env.stub.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: landingEntry(pendingID)})
 			env.stub.Broadcast(ctl.EventIdle, ctl.IdleData{Idle: true})
 		})
 
@@ -559,10 +716,7 @@ func TestRunner(t *testing.T) {
 		// the stub cannot run prompts, once our submit lands it plays the landing
 		// sequence a real ajent would emit for that pendingId
 		env.onSubmit("say hi", func(pendingID string) {
-			env.stub.Broadcast(ctl.EventEntryAppend, ctl.EntryData{
-				Entry: ctl.Entry{ID: "e1", Type: "message",
-					Data: json.RawMessage(`{"queueIds":["` + pendingID + `"]}`)},
-			})
+			env.stub.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: landingEntry(pendingID)})
 			env.stub.Broadcast(ctl.EventIdle, ctl.IdleData{Idle: true})
 		})
 
@@ -616,6 +770,165 @@ func TestRunner(t *testing.T) {
 			return false
 		}, settleWindow, 10*time.Millisecond)
 	})
+
+	t.Run("resyncs_after_redial_through_fleet", func(t *testing.T) {
+		// the landing and the final idle commit while the control link is down: the
+		// redial greets the held subscription with nothing, so only the watcher's
+		// own resync lands the run. Not parallel, since it pins AJENT_HOME for the
+		// process-wide discovery default
+		env, _ := newE2ESched(t, nil)
+
+		submitted := make(chan string, 1)
+		env.onSubmit("say hi", func(pendingID string) { submitted <- pendingID })
+
+		id := env.addOnceJob(t, "say hi")
+		env.h.sched.Start(t.Context())
+		t.Cleanup(env.h.sched.Stop)
+
+		var pid string
+		select {
+		case pid = <-submitted:
+		case <-time.After(settleWindow):
+			t.Fatal("the prompt never reached the stub")
+		}
+
+		// the turn finished unseen: its facts live where the redial's backfill
+		// reads them, never on the wire, then the link drops
+		env.stub.SetSnapshot(ctl.State{Idle: true})
+		env.stub.WriteTranscript(t,
+			session.Entry{ID: "01SCHEDROOT000000000", Type: session.TypeSession,
+				Data: json.RawMessage(`{"version":1}`)},
+			session.Entry{ID: "01SCHEDLANDING0000000", ParentID: "01SCHEDROOT000000000",
+				Type: session.TypeMessage, Data: mustJSON(session.MessageData{
+					Message: llm.Text(llm.RoleUser, "say hi"), QueueIDs: []string{pid}})})
+		env.stub.DropConns()
+
+		run := env.h.waitForRun(id, store.RunOK)
+		assert.Equal(t, env.stub.SessionID(), run.SessionID)
+		assert.GreaterOrEqual(t, env.stub.DialCount(), 2) // the redial came back
+	})
+}
+
+func TestPump(t *testing.T) {
+	// startPump runs one pump over the harness fake, handing back its frame
+	// sink and resync line.
+	startPump := func(t *testing.T) (*testHarness, chan []byte, chan struct{}) {
+		t.Helper()
+		h := newHarness(t, nil)
+		out := make(chan []byte, 8)
+		resync := make(chan struct{}, 1)
+		done := make(chan struct{})
+		go h.sched.pump("01RUNFAKESESSION00", out, resync, done)
+		t.Cleanup(func() { close(done) })
+		return h, out, resync
+	}
+
+	t.Run("forwards_frames", func(t *testing.T) {
+		h, out, _ := startPump(t)
+		frame := idleFrame()
+		h.subscription(1).deliver(frame)
+		assert.Equal(t, frame, nextFrame(t, out))
+	})
+
+	t.Run("resync_repulls_init", func(t *testing.T) {
+		h, _, resync := startPump(t)
+		h.subscription(1)
+		resync <- struct{}{}
+
+		require.Eventually(t, func() bool {
+			h.runner.mu.Lock()
+			defer h.runner.mu.Unlock()
+			return h.runner.resyncs == 1
+		}, settleWindow, 10*time.Millisecond)
+	})
+
+	t.Run("drop_retires_stale_frames", func(t *testing.T) {
+		h, out, _ := startPump(t)
+		first := h.subscription(1)
+		first.onDrop() // the queue overflowed: the pump rebuilds on a fresh subscription
+		second := h.subscription(2)
+
+		// a frame still in flight from the retired subscription never lands
+		// behind its replacement's greeting
+		first.deliver(idleFrame())
+		second.deliver(initFrame())
+		assert.Equal(t, initFrame(), nextFrame(t, out))
+	})
+}
+
+func TestApply(t *testing.T) {
+	t.Parallel()
+
+	const pid = "run-7"
+	landing := eventFrameSeq(1, ctl.EventEntryAppend, ctl.EntryData{Entry: landingEntry(pid)})
+	cases := []struct {
+		name        string
+		frames      [][]byte
+		wantResyncs int
+		wantStatus  string // empty keeps watching
+	}{
+		{name: "first_online_never_resyncs",
+			frames: [][]byte{initFrame(), childFrame(fleet.ChildOnline)}},
+		{name: "online_after_gap_resyncs",
+			frames:      [][]byte{initFrame(), childFrame(fleet.ChildReconnecting), childFrame(fleet.ChildOnline)},
+			wantResyncs: 1},
+		{name: "fresh_init_closes_gap",
+			frames: [][]byte{initFrame(), childFrame(fleet.ChildReconnecting), initFrame(),
+				childFrame(fleet.ChildOnline)}},
+		{name: "exited_before_landing_fails",
+			frames:     [][]byte{initFrame(), childFrame(fleet.ChildExited)},
+			wantStatus: store.RunFailed},
+		{name: "exited_after_landing_completes",
+			frames:     [][]byte{initFrame(), landing, childFrame(fleet.ChildExited)},
+			wantStatus: store.RunOK},
+		{name: "gone_before_landing_fails",
+			frames:     [][]byte{initFrame(), childFrame(fleet.ChildGone)},
+			wantStatus: store.RunFailed},
+		{name: "gone_after_landing_waits", // a replacement instance may still adopt the stream
+			frames: [][]byte{initFrame(), landing, childFrame(fleet.ChildGone)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &watchState{pid: pid}
+			resyncs := 0
+			var got outcome
+			for _, f := range tc.frames {
+				if got = w.apply(f, func(string) {}, func() { resyncs++ }); got.status != "" {
+					break
+				}
+			}
+			assert.Equal(t, tc.wantResyncs, resyncs)
+			assert.Equal(t, tc.wantStatus, got.status)
+		})
+	}
+}
+
+// subscription hands back the fake's nth subscription, once the pump served it.
+func (h *testHarness) subscription(n int) fakeSub {
+	h.t.Helper()
+	require.Eventually(h.t, func() bool {
+		h.runner.mu.Lock()
+		defer h.runner.mu.Unlock()
+		return len(h.runner.subs) >= n
+	}, settleWindow, 10*time.Millisecond)
+	h.runner.mu.Lock()
+	defer h.runner.mu.Unlock()
+	return h.runner.subs[n-1]
+}
+
+// nextFrame reads one frame off a pump's sink, a stall fails through the window.
+func nextFrame(t *testing.T, out <-chan []byte) []byte {
+	t.Helper()
+	var got []byte
+	require.Eventually(t, func() bool {
+		select {
+		case got = <-out:
+			return true
+		default:
+			return false
+		}
+	}, settleWindow, 10*time.Millisecond)
+	return got
 }
 
 func (h *testHarness) fireWithTools(name, tools string) int64 {

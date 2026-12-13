@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jentfoo/ajent-swarm/pkg/fleet"
@@ -75,6 +76,7 @@ type Runner interface {
 	StopSession(ctx context.Context, sessionID string) error
 	Subscribe(sessionID string, deliver func([]byte), onDrop func()) (*fleet.Subscription, error)
 	Unsubscribe(sub *fleet.Subscription)
+	Resync(sub *fleet.Subscription) // re-pushes one subscription's init
 	ProviderBusyAt(provider string) time.Time
 	ClaimRelease(provider string, window time.Duration) bool
 	NoteRelease(provider string)
@@ -148,8 +150,9 @@ func (s *Scheduler) execute(run store.Run, j store.Job) {
 	}
 
 	frames := make(chan []byte, framesQueue)
+	resync := make(chan struct{}, 1)
 	watching := make(chan struct{})
-	go s.pump(res.SessionID, frames, watching)
+	go s.pump(res.SessionID, frames, resync, watching)
 	defer close(watching)
 
 	// the prompt carries its synthetic pendingId, matching the stream watcher
@@ -164,15 +167,47 @@ func (s *Scheduler) execute(run store.Run, j store.Job) {
 		return
 	}
 
-	status := s.awaitSettled(run, j, frames)
+	status := s.awaitSettled(run, j, frames, resync)
 	s.finish(run, j, status.status, status.err)
 }
 
+// frameSink is one subscription's handoff into the watcher's frame channel.
+// Once retired it refuses every frame, so nothing from a replaced subscription
+// lands behind its replacement's greeting.
+type frameSink struct {
+	mu   sync.Mutex
+	out  chan<- []byte
+	live bool
+}
+
+// deliver offers one frame to the watcher: a retired sink or a full channel
+// drops it, the sender never blocks.
+func (f *frameSink) deliver(b []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.live {
+		return
+	}
+	select {
+	case f.out <- b:
+	default:
+	}
+}
+
+// retire closes the handoff, later frames offered here go nowhere.
+func (f *frameSink) retire() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.live = false
+}
+
 // pump keeps one live subscription on the session's stream for as long as
-// watching lasts: it re-subscribes after an overflow drop and retries while no
-// actor tracks the session yet. Frames flow into out, drops need no signal,
-// because every fresh subscription greets with a reconciling init.
-func (s *Scheduler) pump(sessionID string, out chan<- []byte, done <-chan struct{}) {
+// watching lasts: it re-subscribes after an overflow drop, retries while no
+// actor tracks the session yet, and answers each resync request by re-pulling
+// the subscription's init. Drops need no signal, because every fresh
+// subscription greets with a reconciling init.
+func (s *Scheduler) pump(sessionID string, out chan<- []byte,
+	resync <-chan struct{}, done <-chan struct{}) {
 	for {
 		select {
 		case <-done:
@@ -180,20 +215,14 @@ func (s *Scheduler) pump(sessionID string, out chan<- []byte, done <-chan struct
 		default:
 		}
 
+		sink := &frameSink{out: out, live: true}
 		dropped := make(chan struct{}, 1)
-		sub, err := s.runner.Subscribe(sessionID,
-			func(b []byte) { // a wedged watcher loses the subscription fail-open
-				select {
-				case out <- b:
-				default:
-				}
-			},
-			func() {
-				select {
-				case dropped <- struct{}{}:
-				default:
-				}
-			})
+		sub, err := s.runner.Subscribe(sessionID, sink.deliver, func() {
+			select {
+			case dropped <- struct{}{}:
+			default:
+			}
+		})
 		if err != nil {
 			select {
 			case <-done:
@@ -203,12 +232,20 @@ func (s *Scheduler) pump(sessionID string, out chan<- []byte, done <-chan struct
 			continue
 		}
 
-		select {
-		case <-done:
-			s.runner.Unsubscribe(sub)
-			return
-		case <-dropped: // the queue overflowed, rebuild on a fresh subscription
-			s.runner.Unsubscribe(sub)
+		var replaced bool
+		for !replaced {
+			select {
+			case <-done:
+				sink.retire()
+				s.runner.Unsubscribe(sub)
+				return
+			case <-dropped: // the queue overflowed, rebuild on a fresh subscription
+				sink.retire()
+				s.runner.Unsubscribe(sub)
+				replaced = true
+			case <-resync: // held state may have missed events, pull a fresh init
+				s.runner.Resync(sub)
+			}
 		}
 	}
 }
@@ -280,15 +317,20 @@ func retriable(err error) bool {
 	}
 }
 
-// watchState is the run watcher's reconciled view of one session.
+// watchState is the run watcher's reconciled view of one session, kept in step
+// with the TS session store: an init replaces the derived facts and resets the
+// watermark, events apply only above it.
 type watchState struct {
 	pid string // the run's pendingId
+	seq uint64 // last applied event number, everything at or below is dropped
 
 	landed   bool // a committed entry carries our pendingId in its queueIds
-	idle     bool // the prompt's rest state flipped true after landing
+	idle     bool // the session's rest state, counted once the prompt landed
 	dialogs  int  // open dialogs from the latest init, tracked by events since
 	awaiting bool // awaiting_input recorded on the run row
-	stopped  bool // the session itself ended
+	stopped  bool // the session ended, a gone one may still get a replacement
+	exited   bool // it exited cleanly, which completes a landed prompt
+	degraded bool // the child lost its link since the last init
 }
 
 // outcome is a terminal watcher conclusion, an empty status keeps waiting.
@@ -298,8 +340,10 @@ type outcome struct {
 }
 
 // apply folds one raw stream frame into the state, reporting any terminal
-// conclusion it implies. persist records transient status flips on the run row.
-func (w *watchState) apply(raw []byte, persist func(status string)) outcome {
+// conclusion it implies. persist records transient status flips on the run
+// row, resync asks for a fresh init whenever the stream's continuity broke and
+// held state may have missed events.
+func (w *watchState) apply(raw []byte, persist func(status string), resync func()) outcome {
 	var head struct {
 		Type string `json:"type"`
 	}
@@ -308,18 +352,10 @@ func (w *watchState) apply(raw []byte, persist func(status string)) outcome {
 	}
 
 	switch head.Type {
-	case fleet.FrameInit: // full replacement: reset the reconciled view
+	case fleet.FrameInit:
 		var f fleet.InitFrame
 		if err := json.Unmarshal(raw, &f); err == nil {
-			w.dialogs = len(f.State.Interactions)
-			// fold first: a late subscriber's landing lives only in the entry tail
-			if slices.ContainsFunc(f.Entries, func(e ctl.Entry) bool { return landsEntry(e, w.pid) }) {
-				w.landed = true
-			}
-			// folded first, so an init with landing plus idle still concludes
-			if w.landed && f.State.Idle {
-				w.idle = true
-			}
+			w.applyInit(f)
 		}
 
 	case fleet.FrameEvent:
@@ -328,19 +364,57 @@ func (w *watchState) apply(raw []byte, persist func(status string)) outcome {
 			return w.applyEvent(f.Event, persist)
 		}
 
-	case fleet.FrameChild: // swarm lifecycle facts only it knows
+	case fleet.FrameChild:
 		var f fleet.ChildFrame
-		if err := json.Unmarshal(raw, &f); err == nil &&
-			(f.State == fleet.ChildExited || f.State == fleet.ChildGone) {
-			w.stopped = true
+		if err := json.Unmarshal(raw, &f); err == nil {
+			w.applyChild(f.State, resync)
 		}
 	}
 
 	return w.settle(persist)
 }
 
-// applyEvent folds one upstream event into the state.
+// applyInit replaces the derived view with one init's snapshot and entry
+// tail, resetting the watermark: an instance renumbers seq from one.
+func (w *watchState) applyInit(f fleet.InitFrame) {
+	w.seq = 0
+	w.degraded = false
+	w.dialogs = len(f.State.Interactions)
+	// fold first: a late subscriber's landing lives only in the entry tail.
+	// Landing is sticky, a tail too short to hold it never un-commits it.
+	if slices.ContainsFunc(f.Entries, func(e ctl.Entry) bool { return landsEntry(e, w.pid) }) {
+		w.landed = true
+	}
+	// folded first, so an init with landing plus idle still concludes
+	w.idle = w.landed && f.State.Idle
+}
+
+// applyChild folds one swarm lifecycle transition. A redial greets held
+// subscribers with nothing, so a child back online after a gap asks for the
+// snapshot a resync carries.
+func (w *watchState) applyChild(state string, resync func()) {
+	switch state {
+	case fleet.ChildReconnecting:
+		w.degraded = true
+	case fleet.ChildOnline:
+		if w.degraded {
+			resync()
+		}
+	case fleet.ChildExited:
+		w.stopped, w.exited = true, true
+	case fleet.ChildGone:
+		w.stopped = true
+	}
+}
+
+// applyEvent folds one upstream event into the state. Events at or below the
+// watermark drop, a replayed frame never counts twice.
 func (w *watchState) applyEvent(ev ctl.Event, persist func(string)) outcome {
+	if ev.Seq <= w.seq {
+		return outcome{}
+	}
+	w.seq = ev.Seq
+
 	switch ev.Name {
 	case ctl.EventEntryAppend:
 		var d ctl.EntryData
@@ -368,8 +442,8 @@ func (w *watchState) applyEvent(ev ctl.Event, persist func(string)) outcome {
 
 	case ctl.EventIdle:
 		var d ctl.IdleData
-		if err := ev.Decode(&d); err == nil && d.Idle && w.landed {
-			w.idle = true
+		if err := ev.Decode(&d); err == nil {
+			w.idle = w.landed && d.Idle // the rest state counts once the prompt landed
 		}
 
 	case ctl.EventSessionExit: // always the last event before close
@@ -388,10 +462,11 @@ func (w *watchState) applyEvent(ev ctl.Event, persist func(string)) outcome {
 // settle derives transient status flips and any terminal conclusion from the
 // reconciled state.
 func (w *watchState) settle(persist func(status string)) outcome {
-	if w.stopped && !w.landed {
-		return outcome{store.RunFailed, "session ended before it accepted the prompt"}
-	}
 	switch {
+	case w.stopped && !w.landed:
+		return outcome{store.RunFailed, "session ended before it accepted the prompt"}
+	case w.exited: // the session.exit event's rule: a landed prompt's clean end completes it
+		return outcome{store.RunOK, ""}
 	case w.dialogs > 0 && !w.awaiting: // parked at a tool barrier or question
 		w.awaiting = true
 		persist(store.RunAwaitingInput)
@@ -414,14 +489,22 @@ func runBudget(minutes int) (time.Duration, bool) {
 }
 
 // awaitSettled consumes the run's stream until it concludes or its bounded
-// timeout lands. The budget runs from the row's start, so launch time counts,
-// a job with no timeout watches unbounded.
-func (s *Scheduler) awaitSettled(run store.Run, j store.Job, frames <-chan []byte) outcome {
+// timeout lands. The watcher's requests for a fresh init flow out through
+// resync to the pump. The budget runs from the row's start, so launch time
+// counts, a job with no timeout watches unbounded.
+func (s *Scheduler) awaitSettled(run store.Run, j store.Job, frames <-chan []byte,
+	resync chan<- struct{}) outcome {
 	w := &watchState{pid: pendingID(run)}
 	persist := func(status string) {
 		run.Status = status
 		if err := s.store.UpdateRun(s.ctx, run); err != nil {
 			s.log.Warn("run status not persisted", "run", run.ID, "err", err)
+		}
+	}
+	requestResync := func() {
+		select {
+		case resync <- struct{}{}:
+		default: // one pending request covers every frame until the pump catches up
 		}
 	}
 
@@ -441,7 +524,7 @@ func (s *Scheduler) awaitSettled(run store.Run, j store.Job, frames <-chan []byt
 			return outcome{store.RunFailed, interruptedNote}
 
 		case raw := <-frames:
-			if o := w.apply(raw, persist); o.status != "" {
+			if o := w.apply(raw, persist, requestResync); o.status != "" {
 				return o
 			}
 		}

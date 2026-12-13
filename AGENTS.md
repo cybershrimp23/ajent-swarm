@@ -83,7 +83,8 @@ wiring layer, and the frontend starts at `web/src/main.tsx` → `App.tsx` → pr
   sets and a deterministic `run-<id>` pending id, then watches the stream until the run
   lands, parks at a dialog as `awaiting_input`, times out, or ends. Stops the session after,
   unless the job sets `keep_alive`. Its stream watcher implements the same watermark machine
-  as the TS session store, keep them in step.
+  as the TS session store and pulls a fresh init after a child reconnect like it, keep them
+  in step.
 - `pkg/store`: SQLite persistence (leaf, imports only stdlib + the driver). One connection,
   WAL, embedded numbered migrations. Job timestamps are unix seconds, run timestamps unix
   milliseconds. `StartScheduledFire` claims a job and inserts its run row in one transaction

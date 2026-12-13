@@ -31,19 +31,28 @@ type fakeRunner struct {
 	ops       []string   // verb log across calls: "tools", "submit"
 	stopped   []string
 	titles    map[string]string // last title written per session id
-	subscribe int               // subscribe calls the runner served
+	subs      []fakeSub         // every subscription served, oldest first
+	resyncs   int               // Resync calls served
 
-	launchErr   error         // Launch fails with this when set
-	sessionID   string        // session id Launch returns
-	submitFailN int           // the first N submits fail as unavailable
-	toolsSetErr error         // ToolsSet fails with this when set
-	titleErr    error         // SetTitle fails with this when set
-	blockLaunch chan struct{} // set: Launch blocks until closed, per call
-	deliver     func([]byte)  // deliverer of the latest subscription
-	onDrop      func()
+	launchErr   error                // Launch fails with this when set
+	sessionID   string               // session id Launch returns
+	submitFailN int                  // the first N submits fail as unavailable
+	toolsSetErr error                // ToolsSet fails with this when set
+	titleErr    error                // SetTitle fails with this when set
+	blockLaunch chan struct{}        // set: Launch blocks until closed, per call
 	busyAt      map[string]time.Time // provider -> scripted activity moment
 	floors      map[string]time.Time // release floors, folded into busy at
 }
+
+// fakeSub is one subscription the fake served: tests drive its sink and drop
+// signal by hand.
+type fakeSub struct {
+	deliver func([]byte)
+	onDrop  func()
+}
+
+// The fake satisfies the runner surface.
+var _ Runner = (*fakeRunner)(nil)
 
 // sharesGate reports whether a fact keyed by one provider applies to
 // another's gate.
@@ -169,12 +178,13 @@ func (f *fakeRunner) SetTitle(_ context.Context, sessionID, title string) error 
 }
 
 // deliverToWatcher plays the landing sequence a real ajent emits after a
-// submit: the committed entry carrying our pendingId, then idle.
+// submit: the committed entry carrying our pendingId, then idle. It sinks into
+// the newest subscription, mu must be held.
 func (f *fakeRunner) deliverToWatcher() {
-	deliver := f.deliver
-	if deliver == nil {
+	if len(f.subs) == 0 {
 		return
 	}
+	deliver := f.subs[len(f.subs)-1].deliver
 	pid := f.submits[len(f.submits)-1].PendingID
 	go func() {
 		deliver(landingFrame(pid))
@@ -191,30 +201,49 @@ func (f *fakeRunner) StopSession(_ context.Context, sessionID string) error {
 
 func (f *fakeRunner) Subscribe(_ string, deliver func([]byte), onDrop func()) (*fleet.Subscription, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.subscribe++
-	f.deliver = deliver
-	f.onDrop = onDrop
+	sub := fakeSub{deliver: deliver, onDrop: onDrop}
+	f.subs = append(f.subs, sub)
+	pid, submitted := f.landingLocked()
+	f.mu.Unlock()
 
-	// model the reconciling init: a landing that committed before this
-	// subscription attached still reaches the watcher through it
-	if n := len(f.submits); n > 0 {
-		pid := f.submits[n-1].PendingID
-		go f.replay(pid)
+	// model the reconciling greeting: a landing that committed before this
+	// subscription attached still reaches the watcher through its init
+	if submitted {
+		go sub.deliver(greeting(f.sessionID, pid))
 	}
 	return nil, nil // a fake needs no real subscription handle
 }
 
-// replay delivers the landing sequence for a prompt that already submitted.
-func (f *fakeRunner) replay(pid string) {
+func (f *fakeRunner) Unsubscribe(*fleet.Subscription) {}
+
+// Resync re-greets the newest subscription the way the manager re-pushes its
+// init, carrying whatever landing already committed.
+func (f *fakeRunner) Resync(*fleet.Subscription) {
 	f.mu.Lock()
-	deliver := f.deliver
-	f.mu.Unlock()
-	deliver(landingFrame(pid))
-	deliver(idleFrame())
+	defer f.mu.Unlock()
+	f.resyncs++
+	pid, submitted := f.landingLocked()
+	if submitted && len(f.subs) > 0 {
+		go f.subs[len(f.subs)-1].deliver(greeting(f.sessionID, pid))
+	}
 }
 
-func (f *fakeRunner) Unsubscribe(*fleet.Subscription) {}
+// landingLocked reports the prompt a greeting reconciles, the latest submit's
+// pendingId. mu must be held.
+func (f *fakeRunner) landingLocked() (string, bool) {
+	if len(f.submits) == 0 {
+		return "", false
+	}
+	return f.submits[len(f.submits)-1].PendingID, true
+}
+
+// greeting is the init a fresh or resynced subscription is greeted with: a
+// prompt that already went out reads as landed and idle in the snapshot.
+func greeting(sessionID, pid string) []byte {
+	return mustJSON(fleet.InitFrame{Type: fleet.FrameInit, SessionID: sessionID,
+		State:   fleet.SessionState{State: ctl.State{Idle: true}},
+		Entries: []ctl.Entry{landingEntry(pid)}})
+}
 
 // mustJSON encodes v, only unreachable types fail.
 func mustJSON(v any) []byte {

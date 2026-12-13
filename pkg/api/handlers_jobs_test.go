@@ -141,6 +141,9 @@ func (r *scriptRunner) Subscribe(_ string, deliver func([]byte), _ func()) (*fle
 
 func (r *scriptRunner) Unsubscribe(*fleet.Subscription) {}
 
+// Resync is a no-op: no script here plays child frames, so nothing resyncs.
+func (r *scriptRunner) Resync(*fleet.Subscription) {}
+
 // schedEnv is one full API server wired to a live scheduler over a temp store.
 type schedEnv struct {
 	server *httptest.Server
