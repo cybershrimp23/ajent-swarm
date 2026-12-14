@@ -184,11 +184,7 @@ function QueueChip({
       {state === 'failed' && <span className="badge danger">refused</span>}
       {cause !== undefined && <span className="badge warn">{cause}</span>}
       {editable && (
-        <button
-          type="button"
-          title="Pops this prompt back into the composer"
-          onClick={onEdit}
-        >
+        <button type="button" title="Pops this prompt back into the composer" onClick={onEdit}>
           ✎ edit
         </button>
       )}

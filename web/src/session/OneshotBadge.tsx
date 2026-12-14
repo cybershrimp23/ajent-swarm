@@ -4,8 +4,7 @@ import { BoltIcon } from '../ui/icons'
 
 // oneshotTitle explains the one-shot marker: a cli prompted run that steers
 // its turn with prompts and exits once that turn ends.
-export const oneshotTitle =
-  'One-shot run: a CLI prompt that exits once its turn ends.'
+export const oneshotTitle = 'One-shot run: a CLI prompt that exits once its turn ends.'
 
 // OneshotBadge marks a one-shot run on every surface that lists or heads a
 // session: a labelled chip, or the glyph alone where the row is tight.
