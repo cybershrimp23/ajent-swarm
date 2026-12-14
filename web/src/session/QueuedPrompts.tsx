@@ -186,7 +186,7 @@ function QueueChip({
       {editable && (
         <button
           type="button"
-          title="Edit through recall: pops this prompt back into the composer"
+          title="Pops this prompt back into the composer"
           onClick={onEdit}
         >
           ✎ edit

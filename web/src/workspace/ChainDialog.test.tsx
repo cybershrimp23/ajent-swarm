@@ -115,9 +115,9 @@ describe('ChainDialog', () => {
     const confirm = screen.getByRole('button', { name: 'Chain sessions' })
     expect(confirm.hasAttribute('disabled')).toBe(false)
     await waitFor(() => {
-      // the parent is literally named left, so the line reads where left
-      // left off: the default names whatever the namer resolved
-      expect(screen.getByPlaceholderText(/Continue from where left left off/)).toBeTruthy()
+      // the parent is literally named left, so the line reads continues from
+      // left: the default names whatever the namer resolved
+      expect(screen.getByPlaceholderText(/Empty continues from left/)).toBeTruthy()
     })
 
     await user.click(confirm)
@@ -193,7 +193,7 @@ describe('ChainDialog', () => {
     await user.click(box)
     expect(box).toBeChecked()
     // checking it names what the option does while it stays checked
-    expect(screen.getByText(/right after the handoff lands/)).toBeTruthy()
+    expect(screen.getByText(/once the handoff lands/)).toBeTruthy()
     await user.click(screen.getByRole('button', { name: 'Chain sessions' }))
 
     await waitFor(() => {

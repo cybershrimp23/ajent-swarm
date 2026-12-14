@@ -37,7 +37,7 @@ export default function MobileSettings(): ReactElement {
 
       <h3 className="section-title">Global</h3>
       <section aria-label="Global settings" className="card">
-        <AutoGroupToggle hint />
+        <AutoGroupToggle />
         <TitleModelSelect />
         <p className="muted" style={{ margin: 0, fontSize: 'var(--fs-small)' }}>
           Per-session agent settings live in each session's actions menu.

@@ -3441,10 +3441,6 @@ label {
 .setting-row.check-setting .check-row {
   grid-column: 1 / -1;
 }
-.setting-row .check-hint {
-  grid-column: 1 / -1;
-  font-size: var(--fs-small);
-}
 .setting-row.check-setting .error-text {
   grid-column: 1 / -1;
 }

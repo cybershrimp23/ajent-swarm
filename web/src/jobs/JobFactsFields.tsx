@@ -142,14 +142,11 @@ export function JobFactsFields({
               </label>
             ))}
             {toolOptions.length === 0 && (
-              <p className="muted small-note">
-                No live session to read tool names from; the saved list still applies.
-              </p>
+              <p className="muted small-note">No live session to read tool names from.</p>
             )}
             {errors.tools && <FieldError text={errors.tools} />}
             <p className="muted small-note">
-              The chosen set replaces the session's defaults at launch; names this workspace does
-              not have are ignored. An empty set runs with no tools at all.
+              The chosen set replaces the session's defaults at launch.
             </p>
           </>
         )}

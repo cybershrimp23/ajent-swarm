@@ -193,8 +193,9 @@ describe('QueueComposer', () => {
   it('states the fixed policy as text instead of controls', () => {
     renderComposer()
 
-    expect(screen.getByText(/its provider has been quiet for a minute/)).toBeInTheDocument()
-    expect(screen.getByText(/session stays open afterwards/)).toBeInTheDocument()
+    expect(
+      screen.getByText(/Runs once its provider has been quiet for a minute/),
+    ).toBeInTheDocument()
     // nothing the queue pins may pose as an editable control here
     expect(screen.queryByRole('checkbox', { name: 'Run when idle' })).not.toBeInTheDocument()
     expect(

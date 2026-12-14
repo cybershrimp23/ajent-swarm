@@ -117,8 +117,7 @@ export function QueueComposer({
           />
 
           <p className="muted small-note">
-            Runs in a new session once its provider has been quiet for a minute; the session stays
-            open afterwards. Delete the row to cancel while it waits.
+            Runs once its provider has been quiet for a minute. Delete the row to cancel.
           </p>
 
           {saveError && (

@@ -3,7 +3,7 @@ import type { ReactElement, ReactNode } from 'react'
 import { ChainLinkIcon } from '../ui/icons'
 import { PromptEditor, sessionSource, workspaceSource } from '../ui/PromptEditor'
 import { useAuth } from '../providers/auth'
-import { ModelSelect, WorkspaceSelect } from '../ui/LaunchFormFields'
+import { WorkspaceSelect } from '../ui/LaunchFormFields'
 import type { QueueFollowForm } from './useQueueFollowForm'
 
 // queueSubmitLabel names the submit action for both shells' footers.
@@ -41,15 +41,14 @@ export function QueueFields({
         </span>
       </h2>
       <p className="muted small-note">
-        A fresh session launches right away and stays idle until {form.parentName} hands off. It
-        runs the line below as its first prompt.
+        Chaining a session launches right after {form.parentName} completes.
       </p>
 
       <label className="prompt-field">
         Final prompt for {form.parentName} (optional)
         <PromptEditor
           rows={3}
-          placeholder={`Ask ${form.parentName} one last thing. Its answer rides the follow-up's start prompt; leave empty and the follow-up runs its prompt alone.`}
+          placeholder={`Ask ${form.parentName} one last thing. Its answer rides the follow-up's start prompt.`}
           value={form.finalPrompt}
           onChange={form.setFinalPrompt}
           source={sessionSource(form.parentId)}
@@ -79,8 +78,7 @@ export function QueueFields({
       </label>
       {form.command.trim() !== '' && (
         <p className="muted small-note">
-          Runs via sh -c in the follow-up&rsquo;s workspace just before the handoff; its output is
-          placed ahead of the start prompt.
+          Runs via sh -c just before the handoff, its output leading the start prompt.
         </p>
       )}
 
@@ -95,7 +93,7 @@ export function QueueFields({
       </span>
       {form.stopParent && (
         <p className="muted small-note">
-          The parent stops right after the handoff lands. A held seat keeps it running.
+          The parent stops once the handoff lands. A held seat keeps it running.
         </p>
       )}
 
@@ -114,12 +112,6 @@ export function QueueFields({
         home={home}
         customPathTestId="queue-custom-workspace"
       />
-      <ModelSelect form={form} models={form.models} />
-      <p className="muted small-note">
-        Only a final prompt&rsquo;s answer rides the line; without one no parent response is
-        attached. The follow-up starts once {form.parentName} is free of running turns, parked or
-        queued prompts, and open dialogs, so it always sits in review first.
-      </p>
 
       {form.error && (
         <p className="error-text" role="alert">

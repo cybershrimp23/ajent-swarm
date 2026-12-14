@@ -30,8 +30,7 @@ export function ToolsScreen({
   return (
     <PushedScreen title="Tools" onClose={onClose}>
       <p className="muted tools-hint">
-        Toggles apply through the session's own /tools rule: everything can be reshaped before the
-        first prompt, then only enabled.
+        Anything toggles before the first prompt. Afterwards tools can only be re-enabled.
       </p>
       <div className="tool-rows">
         {rows.length === 0 && <p className="muted">No toggleable tools.</p>}

@@ -207,11 +207,6 @@ export function JobEditor({
             )}
           </div>
 
-          <p className="muted small-note">
-            Unattended runs park at tool dialogs: jobs that must finish alone usually want
-            allow-auto or allow-all.
-          </p>
-
           <h3 className="section-title">Trigger</h3>
           <div className="form-grid">
             <label>
@@ -353,8 +348,7 @@ export function JobEditor({
           />
           {draft.triggerCommand.trim() !== '' && (
             <p className="muted small-note">
-              The command runs via sh -c before each fire; a non-matching outcome records the fire
-              as skipped. When the job runs, its output is placed ahead of the prompt.
+              Runs via sh -c before each fire. A non-matching outcome records the fire as skipped.
             </p>
           )}
 

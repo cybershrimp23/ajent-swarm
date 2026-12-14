@@ -498,7 +498,7 @@ export function TranscriptView({
           className="find-open"
           onClick={() => setFindQuery('')}
           aria-label="Find in transcript"
-          title="Search the committed history loaded in this view"
+          title="Search committed history"
         >
           Find
         </button>

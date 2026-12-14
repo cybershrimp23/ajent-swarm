@@ -45,7 +45,7 @@ export function ChainFields({
         <PromptEditor
           rows={3}
           disabled={form.finalRunning}
-          placeholder={`Ask ${form.parentName} one last thing. Its answer rides ${form.childName}'s prompt; leave empty and ${form.childName} runs its prompt alone.`}
+          placeholder={`Ask ${form.parentName} one last thing. Its answer rides ${form.childName}'s prompt.`}
           value={form.finalPrompt}
           onChange={form.setFinalPrompt}
           source={sessionSource(form.parentId)}
@@ -62,7 +62,7 @@ export function ChainFields({
         Prompt for {form.childName}
         <PromptEditor
           rows={4}
-          placeholder={`What should ${form.childName} pick up? Empty sends "Continue from where ${form.parentName} left off."`}
+          placeholder={`What should ${form.childName} pick up? Empty continues from ${form.parentName}.`}
           value={form.childPrompt}
           onChange={form.setChildPrompt}
           source={sessionSource(form.childId)}
@@ -80,8 +80,8 @@ export function ChainFields({
       </label>
       {form.command.trim() !== '' && (
         <p className="muted small-note">
-          Runs via sh -c in {form.childName}&rsquo;s workspace just before the handoff; its output
-          is placed ahead of the prompt.
+          Runs via sh -c just before the handoff, its output leading {form.childName}&rsquo;s
+          prompt.
         </p>
       )}
 
@@ -96,15 +96,9 @@ export function ChainFields({
       </span>
       {form.stopParent && (
         <p className="muted small-note">
-          The parent stops right after the handoff lands. A held seat keeps it running.
+          The parent stops once the handoff lands. A held seat keeps it running.
         </p>
       )}
-
-      <p className="muted small-note">
-        Only a final prompt&rsquo;s answer rides the line; without one no parent response is
-        attached. {form.childName} starts once {form.parentName} is free of running turns, parked or
-        queued prompts, and open dialogs, so it always sits in review first.
-      </p>
 
       {form.error && (
         <p className="error-text" role="alert">
