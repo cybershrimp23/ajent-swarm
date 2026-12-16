@@ -155,6 +155,31 @@ func TestChainHeld(t *testing.T) {
 	}
 }
 
+func TestChainDeliveryHeld(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		st   Status
+		want bool
+	}{
+		{name: "idle"},
+		{name: "dialog", st: Status{digestFacts: digestFacts{OpenInteractions: 1}}, want: true},
+		{name: "running", st: Status{digestFacts: digestFacts{Running: true}}, want: true},
+		{name: "spinning", st: Status{digestFacts: digestFacts{Spinning: true}}, want: true},
+		// the delivering side ignores the child's own queue: parks defer to the
+		// chained line and wire rows already sit ahead of it
+		{name: "queued", st: Status{Queued: 1}},
+		{name: "parked", st: Status{digestFacts: digestFacts{Parked: 1}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, chainDeliveryHeld(&tc.st))
+		})
+	}
+}
+
 // chainStubWorkspace binds a serving stub whose live row carries a real
 // workspace, so chain command tests can run against a directory that exists.
 func chainStubWorkspace(t *testing.T, m *Manager, sessionID, workspace string) *fleettest.Stub {

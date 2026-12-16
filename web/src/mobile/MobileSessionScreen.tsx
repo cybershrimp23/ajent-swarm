@@ -201,6 +201,8 @@ function MobileSessionSurface({ sessionId }: { sessionId: string }): ReactElemen
         }}
         onOutcomeDismissed={(dialogId) => dispatch({ type: 'outcomeDismissed', dialogId })}
       />
+      {/* the chain strip leads: its handoff lands before anything queued */}
+      <ChainStrip sessionId={sessionId} />
       <QueuedPrompts
         queuedRows={snap.queuedRows ?? []}
         parkedRows={snap.parkedRows}
@@ -209,7 +211,6 @@ function MobileSessionSurface({ sessionId }: { sessionId: string }): ReactElemen
         onEdit={() => void recallToEdit()}
         onEditParked={() => void recallParked()}
       />
-      <ChainStrip sessionId={sessionId} />
       {/* desktop keeps its composer visible but disabled behind a dialog. A
           phone hands that room to the answer cards instead, the draft waiting
           in the store for the remount once the dialog settles */}

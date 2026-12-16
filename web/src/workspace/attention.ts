@@ -177,7 +177,8 @@ export type SessionBadge =
 // running: the sequence stopped and names its cause. Running outranks a parked
 // prompt: a live turn reads as making progress while queued counts badge the
 // waiting work beside it, and only an idle session holding its queue badges
-// queued. An unreviewed turn end badges review once
+// queued. An inbound chain outranks a parked prompt too: the handoff lands
+// before that queue flushes. An unreviewed turn end badges review once
 // the run goes quiet, matching the rail's kind badge, while a locally busy
 // snapshot still leads a stale digest. A chained wait outranks plain waiting:
 // the session is held for another one's handoff.
@@ -185,9 +186,10 @@ export function sessionBadgeOf(busy: boolean, item: AttentionItem | undefined): 
   if (item?.kind === 'needs-input') return 'input'
   if (item?.chainFailure !== undefined) return 'failed'
   if (busy || (item?.running ?? false)) return 'running'
+  if (item?.chainedOn !== undefined) return 'chained'
   if (item?.parked) return 'queued'
   if (item?.kind === 'needs-review') return 'review'
-  if (item?.chainedOn !== undefined || item?.deliveringTo !== undefined) return 'chained'
+  if (item?.deliveringTo !== undefined) return 'chained'
   if (item?.kind === 'awaiting') return 'waiting'
   return 'idle'
 }

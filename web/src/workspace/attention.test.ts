@@ -530,6 +530,29 @@ describe('session badge states', () => {
     expect(sessionBadgeOf(false, parent)).toBe('chained')
   })
 
+  it('marks an inbound chain ahead of a parked queue', () => {
+    const chained = deriveItem(
+      row({
+        sessionId: 'sb',
+        kind: 'awaiting',
+        parked: 1,
+        parkedAt: 20,
+        chainedOnId: 'chn_1',
+        chainedOn: '01P',
+      }),
+    )
+    // the handoff lands before anything queued here flushes
+    expect(sessionBadgeOf(false, chained)).toBe('chained')
+    expect(headerBadgeOf(false, chained)).toBe('chained')
+
+    // an outbound link waits behind this session's own queue instead
+    const feeding = deriveItem(
+      row({ sessionId: 'sb', kind: 'awaiting', parked: 1, parkedAt: 20, deliveringTo: '01C' }),
+    )
+    expect(sessionBadgeOf(false, feeding)).toBe('queued')
+    expect(headerBadgeOf(false, feeding)).toBe('queued')
+  })
+
   it('names the chain role for the rail and switcher lines', () => {
     const namer = (id: string) => (id === '01P' ? 'parent' : 'child')
     const child = deriveItem(row({ sessionId: '01C', chainedOn: '01P', chainedOnId: 'chn_1' }))

@@ -809,21 +809,32 @@ func (m *Manager) chainStep(ctx context.Context, snap *chainSnap) bool {
 	return false
 }
 
-// chainHeld reports whether one chain endpoint still holds its step: an open
+// chainHeld reports whether a parent endpoint still holds its step: an open
 // dialog (a tool barrier included), a live turn, a spinner, queued prompts or
 // prompts parked in swarm all mean the session works or waits on its human.
-// Queued and parked prompts hold the step so a chain never fires between a
-// session's owed turns, and unlike the park queue's quiet-only gate, a chain
-// never starts the next session while its predecessor waits for input, so the
-// parent always reads as in review before the child begins.
+// Queued and parked prompts hold so a chain never fires between a session's
+// owed turns, and unlike the park queue's quiet-only gate, a chain never
+// starts the next session while its predecessor waits for input, so the
+// parent always reads as in review before the child begins. The delivering
+// side holds on work alone: see chainDeliveryHeld.
 func chainHeld(st *Status) bool {
 	return st.OpenInteractions > 0 || st.Running || st.Spinning || st.Queued > 0 || st.Parked > 0
 }
 
-// chainInboundHeld reports whether another live chain still delivers into the
-// parent, so a chain stacked behind a chained session holds before its own
+// chainDeliveryHeld reports whether the child endpoint still holds its
+// delivery: an open dialog or a live turn means work in flight. The child's
+// own queued prompts never hold it: parks defer to this line and flush behind
+// it, and wire rows already sit ahead of the submitted one.
+func chainDeliveryHeld(st *Status) bool {
+	return st.OpenInteractions > 0 || st.Running || st.Spinning
+}
+
+// chainInboundHeld reports whether a live chain still delivers into one
+// session, so a chain stacked behind a chained session holds before its own
 // gate: a quiet idle parent that has not received its handoff yet is not a
-// handoff source, and gating on it alone would fire the link early.
+// handoff source, and gating on it alone would fire the link early. The park
+// flush gates on it too, so a queued prompt never outruns the line chained
+// ahead of it.
 func (m *Manager) chainInboundHeld(parentID string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1163,7 +1174,7 @@ func (m *Manager) chainDelivering(ctx context.Context, snap *chainSnap) bool {
 	if !st.serving() {
 		return true // reconnecting
 	}
-	if chainHeld(st) || m.chainRetryPaced(snap) {
+	if chainDeliveryHeld(st) || m.chainRetryPaced(snap) {
 		return true
 	}
 	m.mu.Lock()

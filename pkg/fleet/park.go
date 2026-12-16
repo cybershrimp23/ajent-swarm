@@ -162,13 +162,23 @@ func (a *sessionActor) parkWake() {
 // idle point. Everything behind it waits out a fresh idle point, so released
 // turns never pile onto one quiet moment. A still-busy provider re-arms, a
 // dropped connection waits out the reconnect (which raises the busy floor),
-// and a refused line retries after its own fresh window.
+// an inbound chain holds until its handoff lands, and a refused line retries
+// after its own fresh window.
 func (a *sessionActor) handleParkDue() {
 	a.parkTimer = nil
 	if len(a.parked) == 0 || !a.ready() {
 		return
 	}
 	if time.Now().Before(a.parkQuietAt()) {
+		a.schedulePark()
+		return
+	}
+	// a chained session's queue defers to its inbound link: the handoff line
+	// lands first, and that turn's own provider activity paces this flush
+	// behind its end. The hold re-arms on a fresh window so the tick does not
+	// spin while the chain waits.
+	if a.mgr.chainInboundHeld(a.key.sessionID) {
+		a.busyFloor = time.Now()
 		a.schedulePark()
 		return
 	}

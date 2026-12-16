@@ -16,6 +16,8 @@ import (
 	fleettest "github.com/jentfoo/ajent-swarm/pkg/fleet/fleettest"
 	"github.com/jentfoo/ajent-swarm/pkg/testutil"
 	"github.com/jentfoo/ajent/pkg/ctl"
+	"github.com/jentfoo/ajent/pkg/llm"
+	"github.com/jentfoo/ajent/pkg/session"
 )
 
 // newParkFleet starts a manager whose park window is tuned for tests.
@@ -166,6 +168,35 @@ func startParkFleetAt(t *testing.T, store ParkStore, window time.Duration, home 
 	m.Start(t.Context())
 	t.Cleanup(m.Stop)
 	return m
+}
+
+// newChainParkFleet binds two serving stubs on separate providers over one
+// fast manager, so a busy parent never masks the child's own provider gate
+// while chain holds and park flushes interact.
+func newChainParkFleet(t *testing.T) (*Manager, *fleettest.Stub, *fleettest.Stub) {
+	t.Helper()
+	home := testutil.IsolateHome(t)
+	m := New(Options{
+		Log:            testLogger(),
+		PollInterval:   testPoll,
+		BackoffBase:    testBackoff,
+		BackoffMax:     testBackoffHi,
+		ParkIdleWindow: chainWindow,
+		ChainPoll:      chainTickEvery,
+	})
+	m.Start(t.Context())
+	t.Cleanup(m.Stop)
+	parent := fleettest.New(t, home, fleettest.Options{
+		SessionID: "01CHAINPARKPARENT000", Token: "tok-parent",
+	})
+	parent.SetSnapshot(ctl.State{
+		Session: ctl.Session{ID: parent.SessionID()},
+		Model:   ctl.ModelState{Key: "anthropic/claude-test"},
+	})
+	parent.WriteRegistry(t, os.Getpid(), time.Now())
+	waitForState(t, m, parent.SessionID(), ChildOnline)
+	child := bindProviderStub(t, m, home, "01CHAINPARKCHILD0000", "tok-child", "openai/gpt-test")
+	return m, parent, child
 }
 
 func TestParkPersistence(t *testing.T) {
@@ -405,5 +436,82 @@ func TestPark(t *testing.T) {
 		require.ErrorIs(t, m.QueueSubmit(t.Context(), "01NOBODY00000000", ctl.SubmitParams{Line: "hi"}), ErrUnknownSession)
 		_, _, err := m.QueueRecall(t.Context(), "01NOBODY00000000")
 		require.ErrorIs(t, err, ErrUnknownSession)
+	})
+
+	t.Run("chained_child_flushes_last", func(t *testing.T) {
+		m, parent, child := newChainParkFleet(t)
+		parent.Broadcast(ctl.EventTurnStart, nil) // hold the chain behind a live turn
+		waitForRunning(t, m, parent, true)
+
+		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
+			ChainParams{ChildPrompt: "chained line"})
+		require.NoError(t, err)
+		require.NoError(t, m.QueueSubmit(t.Context(), child.SessionID(),
+			ctl.SubmitParams{Line: "queued prompt", PendingID: "qp1"}))
+		require.Eventually(t, func() bool {
+			for _, s := range m.Sessions() {
+				if s.SessionID == child.SessionID() {
+					return s.Parked == 1
+				}
+			}
+			return false
+		}, time.Second, testPoll)
+
+		// the child's provider sits quiet, yet a live inbound chain holds the
+		// flush past one window: the handoff line lands first
+		require.Never(t, func() bool { return len(submittedLines(child)) > 0 },
+			3*chainWindow, chainTickEvery)
+		assert.Equal(t, ChainWaiting, chainStateOf(t, m, ch.ID))
+
+		// the delivery does not hold on the child's parked prompt: it lands
+		// while the queue still waits, and the queued line flushes behind it
+		parent.Broadcast(ctl.EventTurnEnd, ctl.TurnEndData{Stop: "end_turn"})
+		waitChainState(t, m, ch.ID, ChainDone)
+		require.Len(t, childSubmits(child), 1)
+		assert.Equal(t, "chained line", childSubmits(child)[0])
+
+		require.Eventually(t, func() bool { return len(submittedLines(child)) == 2 },
+			2*time.Second, testPoll)
+		assert.Equal(t, []string{"chained line", "queued prompt"}, submittedLines(child))
+	})
+
+	t.Run("cancel_releases_a_held_queue", func(t *testing.T) {
+		m, parent, child := newChainParkFleet(t)
+		// the stub answers the final prompt but withholds its turn end, so the
+		// chain parks in final while the child sits quiet on another provider
+		parent.OnSubmit(func(p ctl.SubmitParams) {
+			parent.Broadcast(ctl.EventTurnStart, nil)
+			parent.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: ctl.Entry{
+				ID: "01PF1", Type: string(session.TypeMessage), TS: 101,
+				Data: mustJSON(session.MessageData{
+					Message: llm.Text(llm.RoleUser, p.Line), QueueIDs: []string{p.PendingID}}),
+			}})
+			parent.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: ctl.Entry{
+				ID: "01PA1", ParentID: "01PF1", Type: string(session.TypeMessage), TS: 102,
+				Data: mustJSON(session.MessageData{
+					Message: llm.Text(llm.RoleAssistant, "final answer")}),
+			}})
+		})
+
+		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
+			ChainParams{FinalPrompt: "summarize", ChildPrompt: "continue"})
+		require.NoError(t, err)
+		waitChainState(t, m, ch.ID, ChainFinal)
+
+		require.NoError(t, m.QueueSubmit(t.Context(), child.SessionID(),
+			ctl.SubmitParams{Line: "queued prompt"}))
+
+		// only the live inbound chain holds this flush: the final turn runs on
+		// another provider and the child itself sits idle
+		require.Never(t, func() bool { return len(submittedLines(child)) > 0 },
+			3*chainWindow, chainTickEvery)
+
+		require.NoError(t, m.CancelChain(t.Context(), ch.ID))
+		assert.Equal(t, ChainCanceled, chainStateOf(t, m, ch.ID))
+
+		// a terminal link releases the queue at its next quiet point
+		require.Eventually(t, func() bool { return len(submittedLines(child)) == 1 },
+			2*time.Second, testPoll)
+		assert.Equal(t, "queued prompt", submittedLines(child)[0])
 	})
 }

@@ -163,6 +163,8 @@ function SessionSurface({ sessionId, focused }: { sessionId: string; focused: bo
         }}
         onOutcomeDismissed={(dialogId) => dispatch({ type: 'outcomeDismissed', dialogId })}
       />
+      {/* the chain strip leads: its handoff lands before anything queued */}
+      <ChainStrip sessionId={sessionId} />
       <QueuedPrompts
         queuedRows={queuedRows}
         parkedRows={snap.parkedRows}
@@ -171,7 +173,6 @@ function SessionSurface({ sessionId, focused }: { sessionId: string; focused: bo
         onEdit={() => void recallToEdit()}
         onEditParked={() => void recallParked()}
       />
-      <ChainStrip sessionId={sessionId} />
       {showRewind && (
         <RewindDialog
           sessionId={sessionId}
