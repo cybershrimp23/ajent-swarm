@@ -13,7 +13,7 @@
     "format:check": "prettier --check ."
   },
   "dependencies": {
-    "@tanstack/react-virtual": "^3.14.33",
+    "@tanstack/react-virtual": "^3.15.0",
     "diff": "^9.0.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
