@@ -206,11 +206,18 @@ func guard(log *slog.Logger) func(http.Handler) http.Handler {
 						writeError(ww, http.StatusInternalServerError, codeInternalError, "")
 					}
 				}
-				log.Info("request",
+				attrs := []any{
 					"method", r.Method,
 					"path", r.URL.Path,
 					"status", ww.status,
-					"remote", r.RemoteAddr)
+					"remote", r.RemoteAddr,
+				}
+				// routine GET 200s are the bulk of traffic, keep them debug
+				if r.Method == http.MethodGet && ww.status == http.StatusOK {
+					log.Debug("request", attrs...)
+				} else {
+					log.Info("request", attrs...)
+				}
 			}()
 			next.ServeHTTP(ww, r)
 		})

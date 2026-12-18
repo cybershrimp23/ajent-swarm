@@ -1,11 +1,23 @@
 package api
 
 import (
+	"context"
+	"log/slog"
 	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/jentfoo/ajent-swarm/pkg/auth"
+	"github.com/jentfoo/ajent-swarm/pkg/store"
 )
 
 func TestHandler(t *testing.T) {
@@ -94,4 +106,74 @@ func TestHandler(t *testing.T) {
 			assert.Equal(t, "no-cache", static.Header.Get("Cache-Control"))
 		})
 	})
+}
+
+// levelCapture records the level of every record reaching the handler.
+type levelCapture struct {
+	mu     sync.Mutex
+	levels []slog.Level
+}
+
+func (c *levelCapture) Enabled(context.Context, slog.Level) bool { return true }
+
+func (c *levelCapture) Handle(_ context.Context, r slog.Record) error {
+	c.mu.Lock()
+	c.levels = append(c.levels, r.Level)
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *levelCapture) WithAttrs([]slog.Attr) slog.Handler { return c }
+
+func (c *levelCapture) WithGroup(string) slog.Handler { return c }
+
+func (c *levelCapture) snapshot() []slog.Level {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.levels)
+}
+
+func (c *levelCapture) reset() {
+	c.mu.Lock()
+	c.levels = nil
+	c.mu.Unlock()
+}
+
+func TestGuardRequestLogLevels(t *testing.T) {
+	t.Parallel()
+
+	capture := &levelCapture{}
+	st, err := store.Open(filepath.Join(t.TempDir(), store.FileName))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+
+	svc, err := auth.NewService(st, auth.WithBcryptCost(bcrypt.MinCost))
+	require.NoError(t, err)
+	require.NoError(t, svc.EnsureUser(t.Context(), "jent"))
+	server := httptest.NewServer(Handler(Config{Auth: svc, Fleet: newTestFleet(t), Log: slog.New(capture)}))
+	t.Cleanup(server.Close)
+
+	jar, err := cookiejar.New(nil)
+	require.NoError(t, err)
+	client := &http.Client{Jar: jar}
+	base := server.URL
+	bootstrapAndLogin(t, client, base)
+
+	// the bootstrap and login calls logged too, only the requests below matter
+	capture.reset()
+
+	code, _ := callJSON[struct{}](t, client, base, http.MethodGet, "/api/me", nil)
+	require.Equal(t, http.StatusOK, code)
+	code, _ = callJSON[struct{}](t, client, base, http.MethodGet, "/api/nope", nil)
+	require.Equal(t, http.StatusNotFound, code)
+	code, _ = callJSON[struct{}](t, client, base, http.MethodPost, "/api/nope", nil)
+	require.Equal(t, http.StatusNotFound, code)
+	code, _ = callJSON[struct{}](t, client, base, http.MethodPost,
+		"/api/auth/login", map[string]string{"username": "jent", "password": "wrong"})
+	require.Equal(t, http.StatusUnauthorized, code)
+
+	require.Eventually(t, func() bool { return len(capture.snapshot()) == 4 }, time.Second, time.Millisecond)
+	assert.Equal(t,
+		[]slog.Level{slog.LevelDebug, slog.LevelInfo, slog.LevelInfo, slog.LevelInfo},
+		capture.snapshot())
 }
