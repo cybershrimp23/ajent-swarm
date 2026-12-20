@@ -810,23 +810,26 @@ func (m *Manager) chainStep(ctx context.Context, snap *chainSnap) bool {
 }
 
 // chainHeld reports whether a parent endpoint still holds its step: an open
-// dialog (a tool barrier included), a live turn, a spinner, queued prompts or
-// prompts parked in swarm all mean the session works or waits on its human.
+// dialog (a tool barrier included), a live turn, a spinner, a tool call
+// awaiting its result, queued prompts or prompts parked in swarm all mean the
+// session works or waits on its human.
 // Queued and parked prompts hold so a chain never fires between a session's
 // owed turns, and unlike the park queue's quiet-only gate, a chain never
 // starts the next session while its predecessor waits for input, so the
 // parent always reads as in review before the child begins. The delivering
 // side holds on work alone: see chainDeliveryHeld.
 func chainHeld(st *Status) bool {
-	return st.OpenInteractions > 0 || st.Running || st.Spinning || st.Queued > 0 || st.Parked > 0
+	return st.OpenInteractions > 0 || st.Running || st.Spinning ||
+		st.OpenToolCalls > 0 || st.Queued > 0 || st.Parked > 0
 }
 
 // chainDeliveryHeld reports whether the child endpoint still holds its
-// delivery: an open dialog or a live turn means work in flight. The child's
-// own queued prompts never hold it: parks defer to this line and flush behind
-// it, and wire rows already sit ahead of the submitted one.
+// delivery: an open dialog, a live turn or a tool call awaiting its result
+// means work in flight. The child's own queued prompts never hold it: parks
+// defer to this line and flush behind it, and wire rows already sit ahead of
+// the submitted one.
 func chainDeliveryHeld(st *Status) bool {
-	return st.OpenInteractions > 0 || st.Running || st.Spinning
+	return st.OpenInteractions > 0 || st.Running || st.Spinning || st.OpenToolCalls > 0
 }
 
 // chainInboundHeld reports whether a live chain still delivers into one

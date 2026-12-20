@@ -144,6 +144,7 @@ func TestChainHeld(t *testing.T) {
 		{name: "dialog", st: Status{digestFacts: digestFacts{OpenInteractions: 1}}, want: true},
 		{name: "running", st: Status{digestFacts: digestFacts{Running: true}}, want: true},
 		{name: "spinning", st: Status{digestFacts: digestFacts{Spinning: true}}, want: true},
+		{name: "tool wait", st: Status{digestFacts: digestFacts{OpenToolCalls: 1}}, want: true},
 		{name: "queued", st: Status{Queued: 1}, want: true},
 		{name: "parked", st: Status{digestFacts: digestFacts{Parked: 1}}, want: true},
 	}
@@ -167,6 +168,7 @@ func TestChainDeliveryHeld(t *testing.T) {
 		{name: "dialog", st: Status{digestFacts: digestFacts{OpenInteractions: 1}}, want: true},
 		{name: "running", st: Status{digestFacts: digestFacts{Running: true}}, want: true},
 		{name: "spinning", st: Status{digestFacts: digestFacts{Spinning: true}}, want: true},
+		{name: "tool wait", st: Status{digestFacts: digestFacts{OpenToolCalls: 1}}, want: true},
 		// the delivering side ignores the child's own queue: parks defer to the
 		// chained line and wire rows already sit ahead of it
 		{name: "queued", st: Status{Queued: 1}},

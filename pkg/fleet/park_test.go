@@ -400,6 +400,32 @@ func TestPark(t *testing.T) {
 		assert.Empty(t, submittedLines(f))
 	})
 
+	t.Run("tool_wait_holds_the_flush", func(t *testing.T) {
+		m, f := newParkFleet(t, 50*time.Millisecond)
+		// a tool call awaiting its result is work, however long the wait takes:
+		// with no turn and no dialog to vouch for it, the tool events are all
+		// the facts the gate gets
+		f.Broadcast(ctl.EventToolStart, ctl.ToolStartData{ID: "c1", Name: "bash"})
+		require.Eventually(t, func() bool {
+			for _, s := range m.Sessions() {
+				if s.SessionID == f.SessionID() {
+					return s.OpenToolCalls == 1
+				}
+			}
+			return false
+		}, 2*time.Second, testPoll)
+		require.NoError(t, m.QueueSubmit(t.Context(), f.SessionID(), ctl.SubmitParams{Line: "later"}))
+
+		require.Never(t, func() bool { return len(submittedLines(f)) > 0 },
+			150*time.Millisecond, testPoll)
+
+		// the result lands, the wait ends, one fresh window flushes the line
+		f.Broadcast(ctl.EventToolResult, ctl.ToolResultData{ID: "c1", Name: "bash"})
+		require.Eventually(t, func() bool {
+			return len(submittedLines(f)) == 1
+		}, 2*time.Second, testPoll)
+	})
+
 	t.Run("other_provider_busy_does_not_hold", func(t *testing.T) {
 		m, home, f := newProviderFleet(t, 50*time.Millisecond,
 			"01PARKANTHROPIC00000", "tokenA", "anthropic/claude-test")

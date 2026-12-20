@@ -278,6 +278,27 @@ func TestView(t *testing.T) {
 		assert.Equal(t, "context full", v.lastStopErr)
 	})
 
+	t.Run("tool_call_lifecycle_open_close", func(t *testing.T) {
+		// a tool call awaiting its result is the one busy fact some waits have:
+		// no turn runs and no dialog shows while a staged or long tool blocks
+		v := emptyView()
+		assert.Empty(t, v.openToolCalls)
+
+		v.apply(seqEvent(ctl.EventToolStart, 11, ctl.ToolStartData{ID: "c1", Name: "bash"}))
+		v.apply(seqEvent(ctl.EventToolStart, 12, ctl.ToolStartData{ID: "c2", Name: "grep"}))
+		assert.Len(t, v.openToolCalls, 2)
+
+		// a result closes its call, and one for an unknown id stays clean
+		v.apply(seqEvent(ctl.EventToolResult, 13, ctl.ToolResultData{ID: "c1", Name: "bash"}))
+		v.apply(seqEvent(ctl.EventToolResult, 14, ctl.ToolResultData{ID: "ghost", Name: "x"}))
+		assert.Len(t, v.openToolCalls, 1)
+
+		// the watermark machine governs the family like any other: a replayed
+		// start below the seq never re-opens a closed call
+		v.apply(seqEvent(ctl.EventToolStart, 12, ctl.ToolStartData{ID: "c1", Name: "bash"}))
+		assert.Len(t, v.openToolCalls, 1)
+	})
+
 	t.Run("backfill_seeds_turn_end", func(t *testing.T) {
 		// a rebuilt view loses the live turn-end stamp; the branch proves where
 		// its last turn ended and how, so review attention survives reattach

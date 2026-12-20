@@ -165,6 +165,14 @@ func TestDeriveAttention(t *testing.T) {
 				want: Attention{Kind: AttentionWorking},
 			},
 			{
+				name: "tool call awaiting its result works",
+				st: row(func(st *Status) {
+					st.OpenToolCalls = 1
+					st.LastTurnEnd = 900 // a stale turn end never reviews mid-tool
+				}),
+				want: Attention{Kind: AttentionWorking},
+			},
+			{
 				name: "parked prompt outranks review and waits as working",
 				st: row(func(st *Status) {
 					st.LastTurnEnd = 900 // unreviewed, still outranked by the park

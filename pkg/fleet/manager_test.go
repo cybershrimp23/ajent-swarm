@@ -1242,6 +1242,38 @@ func TestProviderBusyAt(t *testing.T) {
 		assert.WithinDuration(t, ended, m.ProviderBusyAt("anthropic"), time.Second)
 	})
 
+	t.Run("tool_wait_counts_as_busy", func(t *testing.T) {
+		// a tool call awaiting its result is work: the gate holds however long
+		// the wait takes, with no turn and no dialog to vouch for it
+		m := New(Options{Log: testLogger()})
+		ended := time.Now().Add(-time.Hour)
+		live := actor(m, "anthropic/claude", ended.UnixMilli(), false)
+		live.status.Store(&Status{
+			digestFacts: digestFacts{SessionID: live.key.sessionID, OpenToolCalls: 1,
+				LastTurnEnd: ended.UnixMilli()},
+			Model:  "anthropic/claude",
+			State:  ChildOnline,
+			served: true,
+		})
+		assert.WithinDuration(t, time.Now(), m.ProviderBusyAt("anthropic"), time.Second)
+	})
+
+	t.Run("tool_wait_at_a_dialog_ages_idle", func(t *testing.T) {
+		// a tool paused at its dialog waits on its human: the dialog's own open
+		// moment anchors the wait and ages past the window like any other
+		m := New(Options{Log: testLogger()})
+		opened := time.Now().Add(-time.Hour)
+		live := actor(m, "anthropic/claude", 0, false)
+		live.status.Store(&Status{
+			digestFacts: digestFacts{SessionID: live.key.sessionID, OpenToolCalls: 1,
+				OpenInteractions: 1, DialogAt: opened.UnixMilli()},
+			Model:  "anthropic/claude",
+			State:  ChildOnline,
+			served: true,
+		})
+		assert.WithinDuration(t, opened, m.ProviderBusyAt("anthropic"), time.Second)
+	})
+
 	t.Run("exited_actor_never_busy", func(t *testing.T) {
 		m := New(Options{Log: testLogger()})
 		live := actor(m, "anthropic/claude", time.Now().Add(-time.Hour).UnixMilli(), true)

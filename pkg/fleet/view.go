@@ -49,6 +49,11 @@ type view struct {
 	segments   map[string]ctl.Segment
 	seat       ctl.SeatState
 
+	// tool calls opened by tool.start and not yet closed by tool.result, keyed
+	// by call id. Event-covered only: a reconnect rebuilds the set, and the
+	// snapshot's running fact covers the turn a lost call ran in.
+	openToolCalls map[string]struct{}
+
 	interactions []ctl.InteractionPendingData // open dialogs, oldest first
 	dialogSeen   map[uint64]int64             // dialog id to when swarm first saw it open
 
@@ -92,6 +97,7 @@ func buildView(snap ctl.State, branch []session.Entry, watermark uint64) *view {
 	}
 	v.tools = nonNilClone(snap.Tools)
 	v.queuedRows = slices.Clone(snap.QueuedRows)
+	v.openToolCalls = make(map[string]struct{})
 	v.activity = make(map[string]ctl.ActivityRow, len(snap.Activity))
 	for _, row := range snap.Activity {
 		v.activity[row.Key] = row
@@ -224,6 +230,20 @@ func (v *view) apply(ev ctl.Event) {
 
 	case ctl.EventTurnStart:
 		v.running = true
+
+	case ctl.EventToolStart:
+		var d ctl.ToolStartData
+		if err := ev.Decode(&d); err != nil || d.ID == "" {
+			return
+		}
+		v.openToolCalls[d.ID] = struct{}{}
+
+	case ctl.EventToolResult: // closes the call even when it never started here
+		var d ctl.ToolResultData
+		if err := ev.Decode(&d); err != nil {
+			return
+		}
+		delete(v.openToolCalls, d.ID)
 
 	case ctl.EventTurnEnd:
 		var d ctl.TurnEndData

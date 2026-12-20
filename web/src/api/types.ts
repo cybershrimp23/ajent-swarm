@@ -216,6 +216,7 @@ export interface SessionStatus {
   running: boolean
   spinning?: boolean // busy at a spinner, absent when false
   idle: boolean
+  openToolCalls?: number // tool calls awaiting their result, absent when none
   queued: number // prompts waiting in the session's queue
   parked?: number // prompts parked in swarm for the session's next idle point
   parkedPrompt?: string // oldest parked prompt, one line
@@ -257,6 +258,7 @@ export interface AttentionRow {
   running: boolean
   spinning?: boolean
   idle: boolean
+  openToolCalls?: number // tool calls awaiting their result, absent when none
   lastTurnEnd?: number // unix milliseconds
   dialogId?: number // oldest open dialog
   dialogPrompt?: string // its prompt, one line

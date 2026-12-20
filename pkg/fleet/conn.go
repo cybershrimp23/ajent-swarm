@@ -56,6 +56,8 @@ type digestFacts struct {
 	Idle             bool   `json:"idle"`
 	LastTurnEnd      int64  `json:"lastTurnEnd,omitempty"` // unix milliseconds
 
+	OpenToolCalls int `json:"openToolCalls,omitempty"` // tool.start seen, tool.result not yet
+
 	DialogID     uint64 `json:"dialogId,omitempty"`     // oldest open dialog
 	DialogPrompt string `json:"dialogPrompt,omitempty"` // its prompt, one line
 	DialogAt     int64  `json:"dialogAt,omitempty"`     // when swarm first saw it, unix ms
@@ -86,15 +88,17 @@ type digestFacts struct {
 	Oneshot bool `json:"oneshot,omitempty"`
 }
 
-// busyAt reports the session's newest busy moment: now while a turn runs,
-// otherwise the last turn end. A dialog pauses its turn mid-flight for an
-// answer, and long waits read as idle once the pause itself ages past the
-// gate window; until then the moment the dialog opened still counts as
-// activity, so brief approvals never make an active provider look quiet.
-// Zero means no known activity.
+// busyAt reports the session's newest busy moment: now while a turn runs or a
+// tool call awaits its result, otherwise the last turn end. A dialog pauses
+// that work mid-flight for an answer, and long waits read as idle once the
+// pause itself ages past the gate window; until then the moment the dialog
+// opened still counts as activity, so brief approvals never make an active
+// provider look quiet. A tool wait has nobody's answer to speed it up, so it
+// holds the gate however long it takes, unless the tool itself sits at a
+// dialog. Zero means no known activity.
 func (f digestFacts) busyAt() time.Time {
-	if f.Running || f.Spinning {
-		if f.DialogAt > 0 { // a paused turn was demonstrably active when its dialog opened
+	if f.Running || f.Spinning || f.OpenToolCalls > 0 {
+		if f.DialogAt > 0 { // work paused at a dialog was demonstrably active when it opened
 			return time.UnixMilli(f.DialogAt)
 		}
 		return time.Now()
@@ -695,6 +699,7 @@ func (a *sessionActor) refreshStatus() {
 		st.Running = a.view.running
 		st.Idle = a.view.idle
 		st.Spinning = a.view.spinning
+		st.OpenToolCalls = len(a.view.openToolCalls)
 		st.Queued = len(a.view.queuedRows)
 		st.OpenInteractions = len(a.view.interactions)
 		st.LastTurnEnd = a.view.lastTurnEnd

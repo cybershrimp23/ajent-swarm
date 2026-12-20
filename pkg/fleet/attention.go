@@ -153,7 +153,8 @@ func (m *Manager) ackFactsFor(statuses []*Status) []ackFacts {
 // deriveAttention folds one serving row and its ack facts into a digest row.
 // Needs input beats a parked prompt, a parked session works while it waits out
 // its quiet window, then an idle agent awaits its next prompt, and only busy
-// sessions work. The digest names only the oldest open dialog, so a session
+// sessions work (a turn live, a spinner up, or a tool call awaiting its
+// result). The digest names only the oldest open dialog, so a session
 // with that one acknowledged still shows a generic count while further dialogs
 // wait. A one-shot works until its run ends, it never awaits a prompt.
 func deriveAttention(st *Status, acks ackFacts) Attention {
@@ -187,7 +188,7 @@ func deriveAttention(st *Status, acks ackFacts) Attention {
 		return row
 	}
 
-	busy := st.Running || st.Spinning
+	busy := st.Running || st.Spinning || st.OpenToolCalls > 0
 	if st.Parked > 0 {
 		row.Kind = AttentionWorking
 		row.Since = st.ParkedAt

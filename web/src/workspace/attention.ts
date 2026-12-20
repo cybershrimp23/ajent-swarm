@@ -55,7 +55,8 @@ export interface AttentionItem {
 
 // deriveItem maps one digest row onto the shared item shape. The kind, reason
 // and wait render verbatim from the server's derivation, only the busy fact
-// folds locally so badges can lead the digest by one snapshot.
+// folds locally so badges can lead the digest by one snapshot. A tool call
+// awaiting its result folds in as busy: the server counts that wait too.
 export function deriveItem(row: AttentionRow): AttentionItem {
   return {
     sessionId: row.sessionId,
@@ -65,7 +66,7 @@ export function deriveItem(row: AttentionRow): AttentionItem {
     pid: row.pid ?? 0,
     dialogId: row.dialogId,
     turnEnd: row.kind === 'needs-review' ? row.lastTurnEnd : undefined,
-    running: sessionBusy(row),
+    running: sessionBusy(row) || (row.openToolCalls ?? 0) > 0,
     parked: (row.parked ?? 0) > 0,
     parkedAt: row.parkedAt,
     oneshot: row.oneshot,
