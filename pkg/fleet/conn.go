@@ -134,6 +134,11 @@ type Status struct {
 	LogPath   string `json:"logPath,omitempty"`
 	ExitCode  *int   `json:"exitCode,omitempty"`
 	LogTail   string `json:"logTail,omitempty"`
+	// Launch options as spawned, so a manual resume or a rebuild relaunches
+	// the same way. Empty for externals and rows written before the columns.
+	LaunchMode    string `json:"launchMode,omitempty"`
+	LaunchTarget  string `json:"launchTarget,omitempty"`
+	CommandPrefix string `json:"commandPrefix,omitempty"`
 
 	served      bool // the actor attached at least once, so view facts are real
 	hadActivity bool // a message entry committed or the session gained a name
@@ -483,6 +488,8 @@ func (a *sessionActor) handle(m actorMsg) {
 		a.handleParkSubmit(msg)
 	case msgParkRecall:
 		a.handleParkRecall(msg)
+	case msgRestoreParks:
+		a.handleRestoreParks()
 	case msgParkDue:
 		a.handleParkDue()
 	case msgInterrupt:

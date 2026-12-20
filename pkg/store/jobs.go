@@ -82,17 +82,20 @@ type Job struct {
 
 // Run is one row of the runs table: a single fire of a job, manual or
 // scheduled. SessionID stays empty until the launch path returned one, a run
-// skipped before launching never gets one.
+// skipped before launching never gets one. SuccessorID never persists: the
+// listing sets it to the session a recovery recreated SessionID as, so history
+// links open the live successor rather than a dead id.
 type Run struct {
-	ID         int64      `json:"id"`
-	JobID      *int64     `json:"jobId,omitempty"` // null for manual ad-hoc runs
-	SessionID  string     `json:"sessionId,omitempty"`
-	Prompt     string     `json:"prompt,omitempty"`
-	Trigger    string     `json:"trigger"`
-	Status     string     `json:"status"`
-	StartedAt  time.Time  `json:"startedAt"`
-	FinishedAt *time.Time `json:"finishedAt,omitempty"`
-	Error      string     `json:"error,omitempty"`
+	ID          int64      `json:"id"`
+	JobID       *int64     `json:"jobId,omitempty"` // null for manual ad-hoc runs
+	SessionID   string     `json:"sessionId,omitempty"`
+	SuccessorID string     `json:"successorId,omitempty"`
+	Prompt      string     `json:"prompt,omitempty"`
+	Trigger     string     `json:"trigger"`
+	Status      string     `json:"status"`
+	StartedAt   time.Time  `json:"startedAt"`
+	FinishedAt  *time.Time `json:"finishedAt,omitempty"`
+	Error       string     `json:"error,omitempty"`
 }
 
 // CreateJob inserts one job row and returns its id, a duplicate name reports
@@ -434,6 +437,9 @@ func (s *Store) RunByID(ctx context.Context, id int64) (Run, error) {
 	if len(runs) == 0 {
 		return Run{}, ErrNotFound
 	}
+	if err = s.attachSuccessors(ctx, runs); err != nil {
+		return Run{}, err
+	}
 	return runs[0], nil
 }
 
@@ -447,12 +453,56 @@ func (s *Store) Runs(ctx context.Context, jobID int64, limit int) ([]Run, error)
 	}
 	q += ` ORDER BY id DESC LIMIT ?`
 	args = append(args, limit)
-	return s.queryRuns(ctx, q, args...)
+	runs, err := s.queryRuns(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	if err = s.attachSuccessors(ctx, runs); err != nil {
+		return nil, err
+	}
+	return runs, nil
+}
+
+// attachSuccessors resolves each run's session id through the recorded
+// rebinds, following a chain of recreates onto the newest id.
+func (s *Store) attachSuccessors(ctx context.Context, runs []Run) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT old_id, new_id FROM session_rebinds`)
+	if err != nil {
+		return fmt.Errorf("read session rebinds: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	successors := make(map[string]string)
+	for rows.Next() {
+		var oldID, newID string
+		if err = rows.Scan(&oldID, &newID); err != nil {
+			return fmt.Errorf("scan session rebind: %w", err)
+		}
+		successors[oldID] = newID
+	}
+	if err = rows.Err(); err != nil {
+		return fmt.Errorf("read session rebinds: %w", err)
+	}
+	for i := range runs {
+		cur := runs[i].SessionID
+		for range rebindHopLimit {
+			next, ok := successors[cur]
+			if !ok || next == runs[i].SessionID {
+				break // no successor, or a cycle guards itself
+			}
+			cur = next
+			runs[i].SuccessorID = cur
+		}
+	}
+	return nil
 }
 
 // runColumns is the projection every runs query reads.
 const runColumns = `id, job_id, session_id, prompt, trigger, status,
     started_at, finished_at, error`
+
+// rebindHopLimit bounds how many recorded rebinds one run's session id walks
+// onto its newest successor, so a malformed chain of rebinds never loops.
+const rebindHopLimit = 8
 
 // queryRuns runs one runs query with its arguments.
 func (s *Store) queryRuns(ctx context.Context, q string, args ...any) ([]Run, error) {

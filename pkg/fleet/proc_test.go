@@ -82,6 +82,8 @@ func TestProc(t *testing.T) {
 				assert.Equal(t, "sh", argv[0])
 				assert.Equal(t, "-c", argv[1])
 				assert.Equal(t, tt.want, argv[2])
+				// the listing summary shows the prefix as typed, never the sh wrapper
+				assert.Equal(t, tt.prefix+" ajent --serve --session "+tt.target, req.summary())
 			})
 		}
 	})

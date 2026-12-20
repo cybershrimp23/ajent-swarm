@@ -241,6 +241,11 @@ export interface SessionStatus {
   logPath?: string
   exitCode?: number | null
   logTail?: string
+  // launch options as spawned, so a resume relaunches the same way. Absent
+  // for externals and rows written before the columns existed.
+  launchMode?: LaunchMode
+  launchTarget?: string
+  commandPrefix?: string
 }
 
 // AttentionKind is the server-derived attention class of one digest row:
@@ -310,6 +315,7 @@ export interface MeReply {
   username: string
   via: string
   home?: string // service host's home dir, for ~-relative workspace labels
+  recovery?: RecoveryState // set while a startup recovery blocks the shell
 }
 
 // --- session command payloads, mirroring pkg/api/handlers_sessions.go ---
@@ -483,6 +489,7 @@ export interface SavedSession {
   target: string
   workspace?: string
   model?: string
+  commandPrefix?: string // the prefix its newest swarm launch used, absent for externals
   startedMs?: number
   updatedMs: number
   messages: number
@@ -563,7 +570,8 @@ export interface QueueRequest {
 export interface Run {
   id: number
   jobId?: number // unlinked when its job was deleted
-  sessionId?: string
+  sessionId?: string // the session the run executed on
+  successorId?: string // the session a recovery recreated it as, links follow it
   prompt?: string
   trigger: 'schedule' | 'manual'
   status: RunStatus
@@ -679,6 +687,76 @@ export interface LaunchResult {
   workspace: string
   logPath: string
   group?: LaunchGroup
+}
+
+// --- recovery shapes, mirroring pkg/fleet/recovery.go ---
+
+// RecoveryState is the startup recovery's lifecycle: pending waits for the
+// operator, resuming runs the launches, and resumed or skipped let the shell
+// open.
+export type RecoveryState = 'pending' | 'resuming' | 'resumed' | 'skipped'
+
+// RecoveryEntryStatus is one lost session's progress through a recovery.
+export type RecoveryEntryStatus =
+  'lost' | 'starting' | 'resumed' | 'recreated' | 'failed' | 'skipped'
+
+// RecoveryEntry is one session a restart lost: the facts a relaunch needs,
+// its status, and the chain, group and park facts derived at read time.
+export interface RecoveryEntry {
+  sessionId: string
+  childId: number
+  newSessionId?: string // set once a missing transcript forced a recreate
+  workspace: string
+  launchMode?: LaunchMode
+  launchTarget?: string
+  model?: string
+  commandPrefix?: string
+  title?: string
+  origin?: 'swarm' | 'external'
+  resumable: boolean // a transcript ajent can resume, false recreates instead
+  blocked?: boolean // recorded in a newer format, never resumed
+  status: RecoveryEntryStatus
+  detail?: string
+  chainedOn?: string // a live chain delivers into this session: the parent id
+  chainedOnId?: string
+  deliveringTo?: string // a live chain this session feeds: the child id
+  deliveringId?: string
+  groupId?: string
+  groupName?: string
+  groupColor?: number
+  parked?: number
+  parkedPrompt?: string
+}
+
+// RecoveryChain is one live chain touching a lost session, prompts clipped
+// to previews so polls stay small.
+export interface RecoveryChain {
+  id: string
+  parentId: string
+  childId: string
+  finalPrompt?: string
+  childPrompt: string
+  state: ChainState
+  reason?: string
+  stopParent?: boolean
+}
+
+// RecoveryPeer is a chain endpoint that is not lost, context for the tree.
+export interface RecoveryPeer {
+  sessionId: string
+  title?: string
+  workspace?: string
+  state: 'live' | 'ended'
+}
+
+// RecoveryReply is GET /api/recovery and the resume/skip replies.
+export interface RecoveryReply {
+  state: RecoveryState | ''
+  createdAt?: number // unix ms the loss was detected
+  resolvedAt?: number
+  entries: RecoveryEntry[]
+  chains: RecoveryChain[]
+  peers: RecoveryPeer[]
 }
 
 // GroupPauseReply is DELETE /api/groups/{id} and DELETE

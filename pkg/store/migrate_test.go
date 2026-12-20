@@ -93,6 +93,10 @@ func TestMigrate(t *testing.T) {
 		    pending_id TEXT NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
 		    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`)
 		require.NoError(t, err)
+		// the later launch migrations run for real against this fixture, so it
+		// carries the children table the first one alters
+		_, err = db.ExecContext(ctx, `CREATE TABLE children (id INTEGER PRIMARY KEY)`)
+		require.NoError(t, err)
 		_, err = db.ExecContext(ctx, `INSERT INTO chains
 		    (id, parent_id, child_id, child_prompt, pending_id, state, created_at, updated_at)
 		    VALUES ('chn_old', '01P', '01C', 'continue', 'pd1', 'waiting', 10, 20)`)
@@ -125,6 +129,59 @@ func TestMigrate(t *testing.T) {
 		assert.True(t, rows[1].StopParent)
 		assert.Equal(t, "01B1", rows[1].Mark)
 		assert.Equal(t, int64(30), rows[1].FinalAt)
+	})
+
+	t.Run("recorded_schema_repaired", func(t *testing.T) {
+		// a pre-release database recorded every migration as applied before the
+		// schema carried them, so Open repairs the launch columns, the recovery
+		// table and the chain references
+		path := filepath.Join(t.TempDir(), FileName)
+		db, err := sql.Open("sqlite", "file:"+path)
+		require.NoError(t, err)
+		ctx := t.Context()
+		_, err = db.ExecContext(ctx, `CREATE TABLE schema_migrations (
+		    version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)`)
+		require.NoError(t, err)
+		for _, m := range readMigrations() {
+			_, err = db.ExecContext(ctx,
+				`INSERT INTO schema_migrations (version, applied_at) VALUES (?, 0)`, m.version)
+			require.NoError(t, err)
+		}
+		_, err = db.ExecContext(ctx, `CREATE TABLE children (
+		    id INTEGER PRIMARY KEY, pid INTEGER NOT NULL, session_id TEXT NOT NULL DEFAULT '',
+		    session_name TEXT NOT NULL DEFAULT '', workspace TEXT NOT NULL DEFAULT '',
+		    argv TEXT, log_path TEXT, started_at INTEGER NOT NULL,
+		    exited_at INTEGER NOT NULL DEFAULT 0, exit_code INTEGER,
+		    exit_note TEXT NOT NULL DEFAULT '', log_tail TEXT NOT NULL DEFAULT '',
+		    origin TEXT NOT NULL DEFAULT 'swarm', oneshot INTEGER NOT NULL DEFAULT 0)`)
+		require.NoError(t, err)
+		_, err = db.ExecContext(ctx, `CREATE TABLE chains (
+		    id TEXT PRIMARY KEY, parent_id TEXT NOT NULL, child_id TEXT NOT NULL,
+		    final_prompt TEXT NOT NULL DEFAULT '', child_prompt TEXT NOT NULL,
+		    pending_id TEXT NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+		    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`)
+		require.NoError(t, err)
+		require.NoError(t, db.Close())
+
+		st, err := Open(path)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = st.Close() })
+
+		cols, err := st.tableColumns(ctx, "children")
+		require.NoError(t, err)
+		for _, col := range launchColumns {
+			assert.Contains(t, cols, col.name)
+		}
+		chainCols, err := st.tableColumns(ctx, "chains")
+		require.NoError(t, err)
+		assert.Contains(t, chainCols, "composed")
+		assert.Contains(t, chainCols, "final_attempt")
+		tables, err := tableNames(t, st)
+		require.NoError(t, err)
+		assert.Contains(t, tables, "recovery")
+		assert.Contains(t, tables, "session_rebinds")
+		_, err = st.Children(ctx)
+		require.NoError(t, err)
 	})
 }
 

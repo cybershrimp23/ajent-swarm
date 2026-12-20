@@ -21,19 +21,22 @@ var (
 )
 
 // SavedSession is one row of the resume picker listing. Target is what
-// --resume takes back for the row: its name, else its id.
+// --resume takes back for the row: its name, else its id. CommandPrefix is
+// the prefix its newest child row launched with, so every resume path
+// relaunches the same way; empty when swarm never spawned it.
 type SavedSession struct {
-	ID        string `json:"id"`
-	Name      string `json:"name,omitempty"`
-	Target    string `json:"target"`
-	Workspace string `json:"workspace,omitempty"`
-	Model     string `json:"model,omitempty"`
-	StartedMs int64  `json:"startedMs,omitempty"` // unix milliseconds
-	UpdatedMs int64  `json:"updatedMs"`           // unix milliseconds
-	Messages  int    `json:"messages"`
-	First     string `json:"first,omitempty"`
-	Blocked   bool   `json:"blocked"` // recorded in a newer format, resume would refuse it
-	Live      bool   `json:"live"`    // tracked by the fleet right now
+	ID            string `json:"id"`
+	Name          string `json:"name,omitempty"`
+	Target        string `json:"target"`
+	Workspace     string `json:"workspace,omitempty"`
+	Model         string `json:"model,omitempty"`
+	CommandPrefix string `json:"commandPrefix,omitempty"`
+	StartedMs     int64  `json:"startedMs,omitempty"` // unix milliseconds
+	UpdatedMs     int64  `json:"updatedMs"`           // unix milliseconds
+	Messages      int    `json:"messages"`
+	First         string `json:"first,omitempty"`
+	Blocked       bool   `json:"blocked"` // recorded in a newer format, resume would refuse it
+	Live          bool   `json:"live"`    // tracked by the fleet right now
 }
 
 // SavedEntriesPage answers one offline transcript read: the branch under a
@@ -56,6 +59,14 @@ func (m *Manager) SavedSessions() ([]SavedSession, error) {
 	m.mu.Lock()
 	live := bulk.SliceToSetBy(func(key actorKey) string { return key.sessionID },
 		bulk.MapKeysSlice(m.actors))
+	// the newest child row per session carries the launch options
+	prefixes := make(map[string]string)
+	for _, cp := range m.children {
+		if cp.rec.SessionID == "" || cp.rec.CommandPrefix == "" {
+			continue
+		}
+		prefixes[cp.rec.SessionID] = cp.rec.CommandPrefix
+	}
 	m.mu.Unlock()
 	out := make([]SavedSession, 0, len(rows))
 	for _, row := range rows {
@@ -65,17 +76,18 @@ func (m *Manager) SavedSessions() ([]SavedSession, error) {
 			target = row.Name
 		}
 		out = append(out, SavedSession{
-			ID:        row.ID,
-			Name:      row.Name,
-			Target:    target,
-			Workspace: row.Workspace,
-			Model:     row.Model,
-			StartedMs: unixMilli(row.Started),
-			UpdatedMs: unixMilli(row.Updated),
-			Messages:  row.Messages,
-			First:     row.First,
-			Blocked:   row.Blocked,
-			Live:      isLive,
+			ID:            row.ID,
+			Name:          row.Name,
+			Target:        target,
+			Workspace:     row.Workspace,
+			Model:         row.Model,
+			CommandPrefix: prefixes[row.ID],
+			StartedMs:     unixMilli(row.Started),
+			UpdatedMs:     unixMilli(row.Updated),
+			Messages:      row.Messages,
+			First:         row.First,
+			Blocked:       row.Blocked,
+			Live:          isLive,
 		})
 	}
 	return out, nil

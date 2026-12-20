@@ -124,6 +124,9 @@ func Handler(cfg Config) http.Handler {
 		{http.MethodPost, "/api/settings/auto-group/resume", srv.handleAutoGroupResume},
 		{http.MethodGet, "/api/saved-sessions", srv.handleSavedSessions},
 		{http.MethodGet, "/api/saved-sessions/{id}/entries", srv.handleSavedEntries},
+		{http.MethodGet, "/api/recovery", srv.handleRecovery},
+		{http.MethodPost, "/api/recovery/resume", srv.handleRecoveryResume},
+		{http.MethodPost, "/api/recovery/skip", srv.handleRecoverySkip},
 
 		{http.MethodGet, "/api/jobs", srv.handleJobList},
 		{http.MethodPost, "/api/jobs", srv.handleJobCreate},

@@ -5,6 +5,7 @@ import { Toasts } from '../hooks/Toasts'
 import { useDocumentTitle } from '../hooks/useDocumentTitle'
 import { useResume } from '../hooks/useResume'
 import { useSessionChannel } from '../hooks/useSessionChannel'
+import { useSwarm } from '../providers/swarm'
 import { useWorkspace } from '../providers/workspace'
 import { sessionBusy } from '../state/eventApplier'
 import { submitTurnEnd } from '../workspace/attention'
@@ -59,7 +60,10 @@ export default function SessionView({
 function SessionSurface({ sessionId, focused }: { sessionId: string; focused: boolean }) {
   const { state, phase, loadOlder, dispatch } = useSessionChannel(sessionId)
   const { acknowledgeDialog, acknowledgeTurn, itemFor } = useWorkspace()
+  const { sessions } = useSwarm()
   const snap = state.snapshot
+  // the roster row keeps the launch facts an ended snapshot never carried
+  const launchOptions = sessions.find((s) => s.sessionId === sessionId)
 
   const {
     draft,
@@ -137,7 +141,13 @@ function SessionSurface({ sessionId, focused }: { sessionId: string; focused: bo
       {ended.show && (
         <div className="banner warn" role="status">
           {ended.text}{' '}
-          <EndedResume sessionId={sessionId} workspace={snap.workspace} onToast={pushToast} />
+          <EndedResume
+            sessionId={sessionId}
+            workspace={snap.workspace}
+            model={snap.model.key}
+            commandPrefix={launchOptions?.commandPrefix}
+            onToast={pushToast}
+          />
         </div>
       )}
 
@@ -222,10 +232,14 @@ function SessionSurface({ sessionId, focused }: { sessionId: string; focused: bo
 function EndedResume({
   sessionId,
   workspace,
+  model,
+  commandPrefix,
   onToast,
 }: {
   sessionId: string
   workspace: string
+  model?: string
+  commandPrefix?: string
   onToast: (text: string, level?: 'info' | 'error') => void
 }) {
   const { resume, resumingId, error } = useResume()
@@ -244,7 +258,7 @@ function EndedResume({
       type="button"
       className="primary"
       disabled={resumingId !== null}
-      onClick={() => void resume(workspace, sessionId)}
+      onClick={() => void resume(workspace, sessionId, { model, commandPrefix })}
     >
       {resumingId !== null ? 'Resuming…' : 'Resume'}
     </button>

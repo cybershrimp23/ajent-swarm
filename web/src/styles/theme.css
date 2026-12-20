@@ -573,6 +573,145 @@ label {
   font-size: var(--fs-display);
 }
 
+/* --- recovery screen: the startup rebuild prompt, one column, chain forest
+   indented one step per link, actions stick to the bottom on phones --- */
+
+.recovery-screen {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--unit) * 3);
+  width: 100%;
+  max-width: 60rem;
+  margin: 0 auto;
+  padding: calc(var(--unit) * 6) calc(var(--unit) * 4);
+  overflow-y: auto;
+}
+.recovery-header h1 {
+  margin: 0 0 calc(var(--unit) * 1);
+}
+.recovery-header p {
+  margin: 0;
+}
+.recovery-limits {
+  max-width: 46rem;
+}
+.recovery-body {
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--unit) * 4);
+}
+.recovery-tree {
+  display: flex;
+  flex-direction: column;
+}
+.recovery-row {
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--unit) * 1);
+  padding: calc(var(--unit) * 2) 0;
+}
+/* a chained child indents behind its parent's spine, one step per link */
+.recovery-row > .recovery-row {
+  margin-left: calc(var(--unit) * 5);
+  padding-left: calc(var(--unit) * 3);
+  border-left: 1px solid var(--border);
+}
+.recovery-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: calc(var(--unit) * 2);
+}
+.recovery-name {
+  font-weight: 600;
+}
+.recovery-dot {
+  display: inline-block;
+}
+.recovery-peer .recovery-name {
+  color: var(--muted);
+}
+.recovery-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: calc(var(--unit) * 3);
+  font-size: var(--fs-small);
+}
+.recovery-path {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
+}
+.recovery-chain {
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--unit) * 1);
+  margin-top: calc(var(--unit) * 1);
+  padding: calc(var(--unit) * 2) calc(var(--unit) * 3);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-size: var(--fs-small);
+}
+.recovery-prompt {
+  display: flex;
+  gap: calc(var(--unit) * 2);
+}
+.recovery-prompt-label {
+  flex: 0 0 6.5rem;
+}
+.recovery-prompt-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: calc(var(--unit) * 3);
+  padding-top: calc(var(--unit) * 3);
+  border-top: 1px solid var(--border);
+}
+.recovery-select {
+  display: flex;
+  gap: calc(var(--unit) * 1);
+  margin-right: auto;
+}
+.recovery-screen.mobile {
+  padding: calc(var(--unit) * 4) calc(var(--unit) * 3)
+    calc(env(safe-area-inset-bottom, 0px) + var(--unit) * 3);
+}
+.recovery-screen.mobile .recovery-row > .recovery-row {
+  margin-left: calc(var(--unit) * 3);
+}
+.recovery-screen.mobile .recovery-prompt {
+  flex-direction: column;
+  gap: calc(var(--unit) * 1);
+}
+.recovery-screen.mobile .recovery-prompt-label {
+  flex-basis: auto;
+}
+/* sticky actions over the scrolling forest, the full record still scrolls
+   beneath them */
+.recovery-screen.mobile .recovery-actions {
+  position: sticky;
+  bottom: calc(-1 * (env(safe-area-inset-bottom, 0px) + var(--unit) * 3));
+  flex-direction: column;
+  align-items: stretch;
+  margin: 0 calc(-1 * var(--unit) * 3);
+  padding: calc(var(--unit) * 3);
+  background: var(--bg);
+}
+.recovery-screen.mobile .recovery-actions button {
+  width: 100%;
+}
+
 /* --- session view placeholder --- */
 
 .session-screen {

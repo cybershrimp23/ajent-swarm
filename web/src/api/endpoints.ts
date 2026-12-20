@@ -28,6 +28,7 @@ import type {
   RecallRow,
   ResolveAnswer,
   ResolveReply,
+  RecoveryReply,
   RewindCandidates,
   RewindReply,
   Run,
@@ -66,6 +67,13 @@ export const fleet = {
     if (before !== '') params.set('before', before)
     return get<SavedEntriesPage>(`/api/saved-sessions/${encodeURIComponent(id)}/entries?${params}`)
   },
+  // Startup recovery: the record behind the rebuild prompt, a resume of the
+  // selected lost sessions (every lost one when omitted), and a skip that
+  // leaves them ended for a manual resume.
+  recovery: () => get<RecoveryReply>('/api/recovery'),
+  recoveryResume: (sessionIds?: string[]) =>
+    post<RecoveryReply>('/api/recovery/resume', sessionIds === undefined ? {} : { sessionIds }),
+  recoverySkip: () => post<RecoveryReply>('/api/recovery/skip'),
 }
 
 // Model options for swarm-level pickers: every live session's registry

@@ -3,8 +3,17 @@ import { useNavigate } from 'react-router'
 
 import { describeError } from '../api/errors'
 import { fleet } from '../api/endpoints'
+import type { LaunchRequest } from '../api/types'
 import { useAuth } from '../providers/auth'
 import { reportLaunchGroup } from './reportLaunchGroup'
+
+// ResumeOptions are the launch options a manual resume passes back, so the
+// relaunched session runs the way it was launched. Ajent restores the model
+// and tools from the transcript, the command prefix only swarm knows.
+export interface ResumeOptions {
+  model?: string
+  commandPrefix?: string
+}
 
 // useResume is the one resume path for an ended session: launch headless
 // --resume under its recorded workspace, then navigate to the new instance or
@@ -12,7 +21,7 @@ import { reportLaunchGroup } from './reportLaunchGroup'
 // this busy and error story, so a request-shape change lands in one place.
 export function useResume(onResumed?: (sessionId: string) => void | Promise<void>): {
   // overlapping calls are dropped while one is in flight
-  resume: (workspace: string, target: string) => Promise<void>
+  resume: (workspace: string, target: string, options?: ResumeOptions) => Promise<void>
   resumingId: string | null // target of the resume in flight, if any
   error: string
 } {
@@ -35,13 +44,14 @@ export function useResume(onResumed?: (sessionId: string) => void | Promise<void
   const inflightRef = useRef(false)
 
   const resume = useCallback(
-    async (workspace: string, target: string): Promise<void> => {
+    async (workspace: string, target: string, options?: ResumeOptions): Promise<void> => {
       if (inflightRef.current) return
       inflightRef.current = true
       setResumingId(target)
       setError('')
       try {
-        const res = await fleet.launch({ workspace, mode: 'resume', target })
+        const req: LaunchRequest = { workspace, mode: 'resume', target, ...options }
+        const res = await fleet.launch(req)
         reportLaunchGroup(res, homeRef.current)
         if (onResumedRef.current !== undefined) await onResumedRef.current(res.sessionId)
         else navigate(`/s/${encodeURIComponent(res.sessionId)}`)

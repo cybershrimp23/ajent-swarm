@@ -3,6 +3,7 @@ import type { ReactNode } from 'react'
 
 import { ApiError, bumpAuthEpoch, onUnauthorized } from '../api/client'
 import { auth } from '../api/endpoints'
+import type { RecoveryState } from '../api/types'
 
 type AuthStatus = 'loading' | 'bootstrap' | 'anon' | 'authed'
 
@@ -10,9 +11,15 @@ interface AuthContextValue {
   status: AuthStatus
   username?: string
   home?: string // the service host's home directory, for ~-relative paths
+  // the startup recovery state while it blocks the shell (pending or
+  // resuming), absent once the record settled or the operator continued
+  recovery?: RecoveryState
   login: (username: string, password: string) => Promise<void>
   bootstrap: (password: string) => Promise<void>
   logout: () => Promise<void>
+  // clearRecovery opens the shell after the recovery screen's Continue, so a
+  // reload is not the only way past a settled record
+  clearRecovery: () => void
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null)
@@ -22,7 +29,11 @@ const AuthContext = createContext<AuthContextValue | null>(null)
 // sessions land on the login screen with the current location kept.
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<AuthStatus>('loading')
-  const [principal, setPrincipal] = useState<{ username?: string; home?: string }>({})
+  const [principal, setPrincipal] = useState<{
+    username?: string
+    home?: string
+    recovery?: RecoveryState
+  }>({})
 
   useEffect(() => {
     let alive = true
@@ -31,7 +42,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       .then((me) => {
         if (!alive) return
         setStatus('authed')
-        setPrincipal({ username: me.username, home: me.home })
+        setPrincipal({ username: me.username, home: me.home, recovery: me.recovery })
       })
       .catch((err: unknown) => {
         if (!alive) return
@@ -60,7 +71,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // 401; the bump retires their notifications before status turns authed.
     bumpAuthEpoch()
     const me = await auth.me()
-    setPrincipal({ username: me.username, home: me.home })
+    setPrincipal({ username: me.username, home: me.home, recovery: me.recovery })
     setStatus('authed')
   }, [])
 
@@ -86,16 +97,31 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
+  const clearRecovery = useCallback(() => {
+    setPrincipal((prev) => ({ ...prev, recovery: undefined }))
+  }, [])
+
   const value = useMemo<AuthContextValue>(
     () => ({
       status,
       username: principal.username,
       home: principal.home,
+      recovery: principal.recovery,
       login,
       bootstrap,
       logout,
+      clearRecovery,
     }),
-    [status, principal.username, principal.home, login, bootstrap, logout],
+    [
+      status,
+      principal.username,
+      principal.home,
+      principal.recovery,
+      login,
+      bootstrap,
+      logout,
+      clearRecovery,
+    ],
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>

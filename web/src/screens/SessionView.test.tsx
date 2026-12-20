@@ -1146,7 +1146,14 @@ describe('SessionView', () => {
       .callsTo('/api/sessions')
       .filter((c) => c.init?.method === 'POST')
       .map((c) => JSON.parse(String(c.init?.body)))
-    expect(launches).toEqual([{ workspace: '/home/you/project', mode: 'resume', target: VIEW }])
+    expect(launches).toEqual([
+      {
+        workspace: '/home/you/project',
+        mode: 'resume',
+        target: VIEW,
+        model: 'anthropic/claude-sonnet',
+      },
+    ])
 
     // success navigates into the live view of the new instance
     await waitFor(() => {

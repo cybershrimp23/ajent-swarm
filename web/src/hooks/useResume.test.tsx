@@ -19,6 +19,14 @@ function Harness({ onResumed }: { onResumed?: (sessionId: string) => void | Prom
       <button type="button" onClick={() => void resume('/w', '01T')}>
         resume
       </button>
+      <button
+        type="button"
+        onClick={() =>
+          void resume('/w', '01T', { model: 'anthropic/claude-x', commandPrefix: 'uv run' })
+        }
+      >
+        resume with options
+      </button>
       <span data-testid="resuming">{resumingId ?? ''}</span>
       <span data-testid="error">{error}</span>
       <span data-testid="path">{location.pathname}</span>
@@ -75,6 +83,38 @@ describe('useResume', () => {
     await vi.waitFor(() => {
       expect(screen.getByTestId('path')).toHaveTextContent('/s/01R')
     })
+  })
+
+  it('passes the stored launch options back on a resume', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const path = String(url)
+        if (path === '/api/me') {
+          return Response.json({ username: 'you', via: 'cookie', home: '/home/you' })
+        }
+        if (path === '/api/sessions' && init?.method === 'POST') {
+          launches.push(JSON.parse(String(init.body)))
+          return Response.json({ sessionId: '01R', pid: 7 })
+        }
+        throw new Error(`unexpected fetch ${path}`)
+      }),
+    )
+
+    const user = userEvent.setup()
+    renderHarness()
+
+    await user.click(screen.getByRole('button', { name: 'resume with options' }))
+
+    expect(launches).toEqual([
+      {
+        workspace: '/w',
+        mode: 'resume',
+        target: '01T',
+        model: 'anthropic/claude-x',
+        commandPrefix: 'uv run',
+      },
+    ])
   })
 
   it('surfaces a refusal inline and stays put', async () => {

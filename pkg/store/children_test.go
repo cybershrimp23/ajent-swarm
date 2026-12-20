@@ -17,13 +17,17 @@ func TestChildren(t *testing.T) {
 		ctx := t.Context()
 
 		id, err := st.CreateChild(ctx, Child{
-			PID:         4242,
-			SessionID:   "01ROUNDTRIP000001",
-			SessionName: "daily",
-			Workspace:   "/repo",
-			Argv:        "--serve --session daily",
-			LogPath:     "/state/children/4242.log",
-			StartedAt:   time.Unix(1000, 0),
+			PID:           4242,
+			SessionID:     "01ROUNDTRIP000001",
+			SessionName:   "daily",
+			Workspace:     "/repo",
+			Argv:          "--serve --session daily",
+			LogPath:       "/state/children/4242.log",
+			StartedAt:     time.Unix(1000, 0),
+			LaunchMode:    "session",
+			LaunchTarget:  "daily",
+			Model:         "anthropic/claude-x",
+			CommandPrefix: "uv run",
 		})
 		require.NoError(t, err)
 		assert.Positive(t, id)
@@ -38,6 +42,11 @@ func TestChildren(t *testing.T) {
 		assert.Equal(t, OriginSwarm, rows[0].Origin) // empty origin defaults to swarm
 		assert.Nil(t, rows[0].ExitCode)
 		assert.True(t, rows[0].ExitedAt.IsZero())
+		// the launch options ride the insert alone, the update never touches them
+		assert.Equal(t, "session", rows[0].LaunchMode)
+		assert.Equal(t, "daily", rows[0].LaunchTarget)
+		assert.Equal(t, "anthropic/claude-x", rows[0].Model)
+		assert.Equal(t, "uv run", rows[0].CommandPrefix)
 
 		code := -1
 		exited := time.Unix(2000, 0)
@@ -58,6 +67,8 @@ func TestChildren(t *testing.T) {
 		assert.Equal(t, -1, *rows[0].ExitCode)
 		assert.Equal(t, "signal: killed", rows[0].ExitNote)
 		assert.Equal(t, "ajent: no model configured", rows[0].LogTail)
+		assert.Equal(t, "session", rows[0].LaunchMode)
+		assert.Equal(t, "uv run", rows[0].CommandPrefix)
 	})
 
 	t.Run("insert_if_absent_dedupes", func(t *testing.T) {

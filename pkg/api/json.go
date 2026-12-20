@@ -33,6 +33,9 @@ const (
 
 	// codeFrameBadRequest is the stream frame counterpart of invalid_request.
 	codeFrameBadRequest = "bad_request"
+
+	// recovery codes, the gate branches on them for the prompt's error copy
+	codeRecoveryNotPending = "recovery_not_pending"
 )
 
 // errorBody is the one error envelope every failure uses, so clients branch

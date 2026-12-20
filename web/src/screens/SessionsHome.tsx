@@ -600,7 +600,12 @@ function ResumeButton({ status: s }: { status: SessionStatus }) {
         type="button"
         className="primary"
         disabled={resumingId !== null}
-        onClick={() => void resume(s.workspace!, s.sessionId)}
+        onClick={() =>
+          void resume(s.workspace!, s.sessionId, {
+            model: s.model,
+            commandPrefix: s.commandPrefix,
+          })
+        }
       >
         Resume
       </button>

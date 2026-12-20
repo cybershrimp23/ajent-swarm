@@ -75,9 +75,13 @@ wiring layer, and the frontend starts at `web/src/main.tsx` → `App.tsx` → pr
   picker, model/tool unions, and composer `@`-file completion against a live session or a
   workspace path (the not-yet-launched case). Handoffs and groups are
   manager-level registries like chains: persisted in SQLite, folded into listing and digest
-  at read time.
-  Feature specs live in `docs/architecture.md`. `fleettest/` provides a stub control-socket
-  server for tests.
+  at read time. Startup recovery (`recovery.go`) records the sessions a restart lost before
+  adopt's exit marks persist, holds the chains touching them without a pump, and resumes or
+  recreates them on demand, releasing a held chain only once the session is back. A resumed
+  parent keeps its recorded final turn, a recreated one re-runs the prompt under a fresh
+  attempt id, and a recreate rebinds chains, group, parks, title, acks and resume-mode job
+  targets onto the new id (`session_rebinds` lets run history follow it). `fleettest/`
+  provides a stub control-socket server for tests.
 - `pkg/sched`: one trigger goroutine claims due jobs, applies an optional shell gate,
   launches through the `Runner` interface (satisfied by `*fleet.Manager`) with custom tool
   sets and a deterministic `run-<id>` pending id, then watches the stream until the run

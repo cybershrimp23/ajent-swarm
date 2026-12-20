@@ -49,6 +49,8 @@ export interface SwitcherRow {
   workspace?: string // carried from the listing, the resume target directory
   exitedAt?: number // unix milliseconds, ended sessions
   oneshot?: boolean // a one-shot (cli prompted) run
+  model?: string // launch facts the resume path hands back
+  commandPrefix?: string
   chainedOn?: string // the session this row waits behind, drives Working anchoring
   // group facts, the listing's first and the digest's while the listing lags;
   // a row without a group omits all three
@@ -99,6 +101,8 @@ export function buildSwitcherRows(
         workspace: s.workspace,
         exitedAt: s.exitedAt,
         oneshot: s.oneshot,
+        model: s.model,
+        commandPrefix: s.commandPrefix,
         groupId: s.groupId,
         groupName: s.groupName,
         groupColor: s.groupColor,

@@ -25,8 +25,14 @@ import (
 	"github.com/jentfoo/ajent/pkg/session"
 )
 
-// testLogger silences fleet logs during tests.
-func testLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
+// testLogger silences fleet logs during tests, SWARM_TEST_LOGS=1 traces one
+// failing test by hand instead.
+func testLogger() *slog.Logger {
+	if os.Getenv("SWARM_TEST_LOGS") == "1" {
+		return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+	return slog.New(slog.DiscardHandler)
+}
 
 // deadPID returns a process id that provably answers no signals anymore: the
 // child ran, was reaped, and its pid is free.

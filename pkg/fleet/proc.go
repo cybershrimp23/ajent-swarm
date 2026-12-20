@@ -205,9 +205,16 @@ func ValidPermission(permission string) bool {
 	return permission == "" || slices.Contains(launchPermissions, permission)
 }
 
-// summary renders the argv a listing shows: the flags after the binary.
+// summary renders the argv a listing shows: the flags after the binary, a
+// command prefix ahead of the binary as it would be typed.
 func (r LaunchRequest) summary() string {
-	return strings.Join(r.argv("ajent")[1:], " ")
+	prefix := r.CommandPrefix
+	r.CommandPrefix = ""
+	args := r.argv("ajent")
+	if prefix != "" {
+		return prefix + " " + strings.Join(args, " ")
+	}
+	return strings.Join(args[1:], " ")
 }
 
 // shellQuote single-quotes one argument for sh, so hostile content stays a
@@ -239,6 +246,12 @@ type ChildRecord struct {
 	LogTail     string
 	Origin      string // SpawnedBySwarm or SpawnedByExternal
 	Oneshot     bool   // a one-shot run, external rows only
+	// Launch options as spawned, empty for externals and rows written before
+	// the columns existed.
+	LaunchMode    string
+	LaunchTarget  string
+	Model         string
+	CommandPrefix string
 }
 
 // spawnedBy renders the record's origin for the listing, rows written before
@@ -248,6 +261,13 @@ func (rec ChildRecord) spawnedBy() string {
 		return SpawnedByExternal
 	}
 	return SpawnedBySwarm
+}
+
+// spawned reports whether the process at pid runs under this row's spawn:
+// the spawned pid itself, or a member of its process group, which a command
+// prefix's shell ran ajent in.
+func (rec ChildRecord) spawned(pid int) bool {
+	return pid > 0 && (pid == rec.PID || groupLeader(pid) == rec.PID)
 }
 
 // ChildStore persists children across service restarts, so a restart can

@@ -117,19 +117,20 @@ func serve(opts Options, stderr io.Writer) int {
 
 	childrenDir := filepath.Join(dir, childrenDirName)
 	fleetMgr := fleet.New(fleet.Options{
-		Log:          log,
-		AjentBin:     bin,
-		ChildrenDir:  childrenDir,
-		ChildStore:   childStore{st: st},
-		TitleStore:   titleStore{st: st},
-		SettingStore: settingsStore{st: st},
-		RecallStore:  recallStore{st: st},
-		AckStore:     ackStore{st: st},
-		ChainStore:   chainStore{st: st},
-		ParkStore:    parkStore{st: st},
-		GroupStore:   groupStore{st: st},
-		KillOnExit:   opts.KillChildren,
-		NoNaming:     opts.NoSessionNaming,
+		Log:           log,
+		AjentBin:      bin,
+		ChildrenDir:   childrenDir,
+		ChildStore:    childStore{st: st},
+		TitleStore:    titleStore{st: st},
+		SettingStore:  settingsStore{st: st},
+		RecallStore:   recallStore{st: st},
+		AckStore:      ackStore{st: st},
+		ChainStore:    chainStore{st: st},
+		ParkStore:     parkStore{st: st},
+		GroupStore:    groupStore{st: st},
+		RecoveryStore: recoveryStore{st: st},
+		KillOnExit:    opts.KillChildren,
+		NoNaming:      opts.NoSessionNaming,
 	})
 	fleetMgr.Start(ctx)
 	defer fleetMgr.Stop()

@@ -1098,10 +1098,11 @@ func queuedEntry(t *testing.T, id, parent, pendingID, text string) session.Entry
 }
 
 // finalPromptEntry builds the user entry a landed final submit commits,
-// carrying the chain's pending id for restart recovery.
+// carrying the chain's pending id for restart recovery. Attempt 1 is the
+// first run, the one a fresh chain and every pre-attempt transcript carry.
 func finalPromptEntry(t *testing.T, id, parent, chainID, text string) session.Entry {
 	t.Helper()
-	return queuedEntry(t, id, parent, chainFinalPendingID(chainID), text)
+	return queuedEntry(t, id, parent, chainFinalPendingID(chainID, 1), text)
 }
 
 // chainPersistStub starts one serving stub with its own transcript file, so
@@ -1798,7 +1799,7 @@ func TestChainFinalPromptGate(t *testing.T) {
 	parentSubmits := submitParams(parent)
 	require.Len(t, parentSubmits, 1)
 	assert.Equal(t, "wrap up", parentSubmits[0].Line)
-	assert.Equal(t, chainFinalPendingID(ch.ID), parentSubmits[0].PendingID)
+	assert.Equal(t, chainFinalPendingID(ch.ID, 1), parentSubmits[0].PendingID)
 	childSubmits := submitParams(child)
 	require.Len(t, childSubmits, 1)
 	assert.Contains(t, childSubmits[0].Line, "fresh answer")
@@ -1983,7 +1984,7 @@ func TestChainUpdateInFinalKeepsProgress(t *testing.T) {
 		ID: "01U2", ParentID: "01A1", Type: string(session.TypeMessage), TS: 101,
 		Data: mustJSON(session.MessageData{
 			Message:  llm.Text(llm.RoleUser, "summarize"),
-			QueueIDs: []string{chainFinalPendingID(ch.ID)}}),
+			QueueIDs: []string{chainFinalPendingID(ch.ID, 1)}}),
 	}})
 	parent.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: ctl.Entry{
 		ID: "01A2", ParentID: "01U2", Type: string(session.TypeMessage), TS: 102,

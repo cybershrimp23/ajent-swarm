@@ -16,7 +16,10 @@ export function RunDetail({ run, onClose }: { run: Run; onClose: () => void }) {
   // the modal card owns vertical scrolling, the recorded transcript flows
   // uncapped inside it, so the detail never nests a second scroller
   const scrollRef = useRef<HTMLDivElement>(null)
-  const status = useSwarm().sessions.find((s) => s.sessionId === run.sessionId)
+  // a recovery may have recreated the run's session under a new id, every
+  // link and read follows the successor
+  const sessionId = run.successorId ?? run.sessionId
+  const status = useSwarm().sessions.find((s) => s.sessionId === sessionId)
 
   return (
     <ModalShell
@@ -49,9 +52,10 @@ export function RunDetail({ run, onClose }: { run: Run; onClose: () => void }) {
         </>
       )}
 
-      {run.sessionId && (
+      {sessionId && (
         <RunSessionFacts
-          run={run}
+          sessionId={sessionId}
+          recreated={run.successorId !== undefined && run.successorId !== run.sessionId}
           status={status}
           scrollOwner={scrollRef}
           showTranscript={showLiveTranscript}
@@ -80,13 +84,15 @@ function RunFacts({ run }: { run: Run }) {
 // RunSessionFacts routes to what the run created: a live session opens in the
 // session view, anything else renders its recorded transcript inline.
 function RunSessionFacts({
-  run,
+  sessionId,
+  recreated,
   status,
   scrollOwner,
   showTranscript,
   onShowTranscript,
 }: {
-  run: Run
+  sessionId: string
+  recreated: boolean
   status?: SessionStatus
   scrollOwner: RefObject<HTMLDivElement | null>
   showTranscript: boolean
@@ -97,12 +103,15 @@ function RunSessionFacts({
     <>
       <h3 className="section-title">Session</h3>
       <p className="mono muted">
-        {run.sessionId}
+        {sessionId}
         {status?.state ? ` · ${status.state}` : ''}
       </p>
+      {recreated && (
+        <p className="muted">Rebuilt after a restart; history above predates the recreate.</p>
+      )}
       {live && !showTranscript && (
         <p>
-          <Link to={`/s/${encodeURIComponent(run.sessionId!)}`} className="btn primary">
+          <Link to={`/s/${encodeURIComponent(sessionId)}`} className="btn primary">
             Open session view
           </Link>{' '}
           <button type="button" onClick={onShowTranscript}>
@@ -111,7 +120,7 @@ function RunSessionFacts({
         </p>
       )}
       {(!live || showTranscript) && (
-        <TranscriptPreview sessionId={run.sessionId!} scrollOwner={scrollOwner} />
+        <TranscriptPreview sessionId={sessionId} scrollOwner={scrollOwner} />
       )}
     </>
   )

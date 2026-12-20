@@ -55,6 +55,10 @@ type msgParkSubmit struct {
 
 type msgParkRecall struct{ reply chan cmdParkRecall }
 
+// msgRestoreParks hands a session parks moved onto it after its actor
+// attached, the rebind a recreated session runs.
+type msgRestoreParks struct{}
+
 // cmdParkRecall carries the popped parked prompt, ok is false when the park
 // list was empty.
 type cmdParkRecall struct {
@@ -250,6 +254,9 @@ func (a *sessionActor) dropPark(row parkedSubmit) {
 
 // restoreParks rejoins the parked lines this session queued before the last
 // restart. One-shot runs refuse parks, so their stored rows drop instead.
+// restoreParks hands one session's persisted parks to its actor exactly
+// once per call: at the first prepare after a restart, and again when a
+// rebind moved rows onto a session whose actor already attached.
 func (a *sessionActor) restoreParks() {
 	rows := a.mgr.takeRestoredParks(a.key.sessionID)
 	if len(rows) == 0 {
@@ -265,6 +272,16 @@ func (a *sessionActor) restoreParks() {
 	// busy floor below waits one full window before any of it flushes
 	a.parked = append(a.parked, rows...)
 	a.log.Info("parked prompts restored", "session", a.key.sessionID, "count", len(rows))
+}
+
+// handleRestoreParks applies a rebind's moved parks onto a live actor.
+func (a *sessionActor) handleRestoreParks() {
+	a.restoreParks()
+	if len(a.parked) > 0 {
+		a.busyFloor = time.Now()
+	}
+	a.refreshStatus()
+	a.schedulePark()
 }
 
 // parkPreview returns the oldest parked prompt's display text, secrets

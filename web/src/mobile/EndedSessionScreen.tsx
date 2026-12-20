@@ -68,7 +68,10 @@ function ResumeButton({ sessionId }: { sessionId: string }): ReactElement {
       }
       // resume on the row's listed target, matching MobileHome; a named row
       // carries id != target so this lookup may match by either field
-      await resume(row.workspace, row.target)
+      await resume(row.workspace, row.target, {
+        model: row.model,
+        commandPrefix: row.commandPrefix,
+      })
     } catch (err) {
       setLookupError(describeError(err, 'Resume failed.'))
     } finally {

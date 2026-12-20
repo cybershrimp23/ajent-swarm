@@ -31,6 +31,13 @@ type Child struct {
 	LogTail     string
 	Origin      string
 	Oneshot     bool
+	// Launch options written at spawn and never updated, so a lost session
+	// relaunches the way it was launched. Externals and rows written before
+	// the columns existed read empty.
+	LaunchMode    string
+	LaunchTarget  string
+	Model         string
+	CommandPrefix string
 }
 
 // CreateChild inserts one child row and returns its id.
@@ -39,11 +46,13 @@ func (s *Store) CreateChild(ctx context.Context, ch Child) (int64, error) {
 		ch.Origin = OriginSwarm
 	}
 	const q = `INSERT INTO children
-        (pid, session_id, session_name, workspace, argv, log_path, started_at, origin, oneshot)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        (pid, session_id, session_name, workspace, argv, log_path, started_at, origin, oneshot,
+         launch_mode, launch_target, model, command_prefix)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	res, err := s.db.ExecContext(ctx, q,
 		ch.PID, ch.SessionID, ch.SessionName, ch.Workspace, nullable(ch.Argv),
-		nullable(ch.LogPath), unixSec(ch.StartedAt), ch.Origin, boolInt(ch.Oneshot))
+		nullable(ch.LogPath), unixSec(ch.StartedAt), ch.Origin, boolInt(ch.Oneshot),
+		ch.LaunchMode, ch.LaunchTarget, ch.Model, ch.CommandPrefix)
 	if err != nil {
 		return 0, fmt.Errorf("insert child: %w", err)
 	}
@@ -62,12 +71,14 @@ func (s *Store) CreateChildIfAbsent(ctx context.Context, ch Child) (int64, bool,
 		ch.Origin = OriginSwarm
 	}
 	const q = `INSERT INTO children
-        (pid, session_id, session_name, workspace, argv, log_path, started_at, origin, oneshot)
-        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+        (pid, session_id, session_name, workspace, argv, log_path, started_at, origin, oneshot,
+         launch_mode, launch_target, model, command_prefix)
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         WHERE NOT EXISTS (SELECT 1 FROM children WHERE pid = ?)`
 	res, err := s.db.ExecContext(ctx, q,
 		ch.PID, ch.SessionID, ch.SessionName, ch.Workspace, nullable(ch.Argv),
-		nullable(ch.LogPath), unixSec(ch.StartedAt), ch.Origin, boolInt(ch.Oneshot), ch.PID)
+		nullable(ch.LogPath), unixSec(ch.StartedAt), ch.Origin, boolInt(ch.Oneshot),
+		ch.LaunchMode, ch.LaunchTarget, ch.Model, ch.CommandPrefix, ch.PID)
 	if err != nil {
 		return 0, false, fmt.Errorf("insert child: %w", err)
 	}
@@ -121,7 +132,8 @@ func (s *Store) DeleteChild(ctx context.Context, id int64) error {
 func (s *Store) Children(ctx context.Context) ([]Child, error) {
 	const q = `SELECT id, pid, session_id, session_name, workspace,
         COALESCE(argv, ''), COALESCE(log_path, ''),
-        started_at, exited_at, exit_code, exit_note, log_tail, origin, oneshot
+        started_at, exited_at, exit_code, exit_note, log_tail, origin, oneshot,
+        launch_mode, launch_target, model, command_prefix
         FROM children ORDER BY id DESC`
 	rows, err := s.db.QueryContext(ctx, q)
 	if err != nil {
@@ -154,7 +166,8 @@ func scanChild(row interface{ Scan(...any) error }) (Child, error) {
 	)
 	if err := row.Scan(&ch.ID, &ch.PID, &ch.SessionID, &ch.SessionName, &ch.Workspace,
 		&ch.Argv, &ch.LogPath, &startedAt, &exitedAt, &exitCode, &ch.ExitNote, &ch.LogTail,
-		&ch.Origin, &oneshot); err != nil {
+		&ch.Origin, &oneshot, &ch.LaunchMode, &ch.LaunchTarget, &ch.Model,
+		&ch.CommandPrefix); err != nil {
 		return Child{}, fmt.Errorf("scan child: %w", err)
 	}
 	ch.StartedAt = fromUnixSec(startedAt)

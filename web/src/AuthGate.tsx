@@ -11,6 +11,7 @@ import MobileSettings from './mobile/MobileSettings'
 import EndedSessionScreen from './mobile/EndedSessionScreen'
 import BootstrapScreen from './screens/BootstrapScreen'
 import JobsHome from './screens/JobsHome'
+import RecoveryScreen from './screens/RecoveryScreen'
 import RunsHistory from './screens/RunsHistory'
 import SessionView from './screens/SessionView'
 import SessionsHome from './screens/SessionsHome'
@@ -19,14 +20,16 @@ import WorkspaceRoute from './screens/WorkspaceRoute'
 // AuthGate renders the shell and routes only once signed in. The pre-auth
 // states stand alone: bootstrap before any password exists, and a redirect to
 // /login that keeps the current path and query so an expired session returns
-// where it started.
+// where it started. A startup recovery in progress replaces the shell with
+// its rebuild screen on every device, since held chains must not race a
+// manual resume from the roster.
 //
 // Two chrome variants host the same route ideas. Desktop keeps the pane-capable
 // bar, mobile swaps in its own routes (launcher and switcher as
 // the root view, a compact single-session screen, full-screen settings, and a
 // read-only transcript for ended sessions.
 export default function AuthGate(): ReactElement {
-  const { status } = useAuth()
+  const { status, recovery } = useAuth()
   const location = useLocation()
   const mobile = useMediaQuery(mobileLayout)
 
@@ -39,6 +42,9 @@ export default function AuthGate(): ReactElement {
   if (status === 'anon') {
     // one string restores the whole deep link, and LoginScreen reads it back
     return <Navigate to="/login" replace state={{ from: location.pathname + location.search }} />
+  }
+  if (recovery === 'pending' || recovery === 'resuming') {
+    return <RecoveryScreen />
   }
 
   if (mobile) {

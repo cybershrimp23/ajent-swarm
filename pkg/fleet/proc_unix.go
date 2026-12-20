@@ -41,3 +41,17 @@ func pidGone(pid int) bool {
 	err = proc.Signal(syscall.Signal(0))
 	return errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrProcessDone)
 }
+
+// groupLeader answers the process group leader's pid for pid, zero when no
+// process answers there. A spawned child leads its own group, so a process
+// a command prefix ran in its place still resolves back to the spawn.
+func groupLeader(pid int) int {
+	if pid <= 0 {
+		return 0
+	}
+	pgid, err := syscall.Getpgid(pid)
+	if err != nil {
+		return 0
+	}
+	return pgid
+}

@@ -131,6 +131,10 @@ record() {
 if [ "$STUB_CHILD_MODE" = "serve" ]; then
   record
 fi
+if [ "$STUB_CHILD_MODE" = "late" ]; then
+  sleep 1
+  record
+fi
 if [ "$STUB_CHILD_MODE" = "exit" ]; then
   echo "ajent: no model configured" >&2
   exit 3
@@ -1040,6 +1044,92 @@ type failingDeleteStore struct{ *fakeChildStore }
 
 func (f failingDeleteStore) DeleteChild(context.Context, int64) error {
 	return errors.New("store down")
+}
+
+func TestLaunchBinding(t *testing.T) {
+	t.Run("launch_options_ride_the_row", func(t *testing.T) {
+		env := newLaunchEnv(t, false)
+		t.Setenv("STUB_CHILD_MODE", "serve")
+		t.Setenv("STUB_SESSION", "01WITHOPTIONS0000001")
+		t.Setenv("STUB_SOCKET", filepath.Join(env.home, "control", "01WITHOPTIONS0000001", "missing.sock"))
+		t.Setenv("STUB_RECORD_FILE", stubRecordPath(env.home, "01WITHOPTIONS0000001"))
+		ws := launchWorkspace(t, env.home)
+
+		_, err := env.m.Launch(t.Context(), LaunchRequest{
+			Workspace: ws, Mode: LaunchSession, Target: "daily",
+			Model: "anthropic/claude-x", CommandPrefix: "env",
+		})
+		require.NoError(t, err)
+		row := childRowOf(t, env.cs, "01WITHOPTIONS0000001")
+		assert.Equal(t, string(LaunchSession), row.LaunchMode)
+		assert.Equal(t, "daily", row.LaunchTarget)
+		assert.Equal(t, "anthropic/claude-x", row.Model)
+		assert.Equal(t, "env", row.CommandPrefix)
+		assert.Equal(t, "env ajent --serve --session daily --model anthropic/claude-x", row.Argv)
+		st, ok := rowFor(env.m.Sessions(), "01WITHOPTIONS0000001")
+		require.True(t, ok)
+		assert.Equal(t, "anthropic/claude-x", st.Model)
+		assert.Equal(t, "env", st.CommandPrefix)
+		assert.Equal(t, "session", st.LaunchMode)
+	})
+
+	t.Run("command_prefix_binds_through_the_group", func(t *testing.T) {
+		env := newLaunchEnv(t, false)
+		t.Setenv("STUB_CHILD_MODE", "serve")
+		t.Setenv("STUB_SESSION", "01PREFIXED0000000001")
+		t.Setenv("STUB_SOCKET", filepath.Join(env.home, "control", "01PREFIXED0000000001", "missing.sock"))
+		t.Setenv("STUB_RECORD_FILE", stubRecordPath(env.home, "01PREFIXED0000000001"))
+		ws := launchWorkspace(t, env.home)
+
+		// the prefix's shell runs the script as a grandchild, its record still
+		// resolves to the spawn through the process group
+		res, err := env.m.Launch(t.Context(), LaunchRequest{Workspace: ws, CommandPrefix: "env"})
+		require.NoError(t, err)
+		assert.Equal(t, "01PREFIXED0000000001", res.SessionID)
+		cp := childFor(env, res.PID)
+		require.NotNil(t, cp)
+		assert.Equal(t, "01PREFIXED0000000001", cp.rec.SessionID)
+		body, err := os.ReadFile(stubRecordPath(env.home, res.SessionID))
+		require.NoError(t, err)
+		var rec struct {
+			PID int `json:"pid"`
+		}
+		require.NoError(t, json.Unmarshal(body, &rec))
+		require.NotEqual(t, res.PID, rec.PID)
+		assert.True(t, env.m.ownedInstance(ctl.Instance{PID: rec.PID, SessionID: res.SessionID}))
+		assert.True(t, cp.rec.spawned(rec.PID))
+		st, ok := rowFor(env.m.Sessions(), "01PREFIXED0000000001")
+		require.True(t, ok)
+		assert.Equal(t, SpawnedBySwarm, st.SpawnedBy)
+		assert.Equal(t, "env", st.CommandPrefix)
+	})
+
+	t.Run("late_launch_binds_once_serving", func(t *testing.T) {
+		env := newLaunchEnv(t, false)
+		t.Setenv("STUB_CHILD_MODE", "late")
+		t.Setenv("STUB_SESSION", "01LATELAUNCH00000001")
+		t.Setenv("STUB_SOCKET", filepath.Join(env.home, "control", "01LATELAUNCH00000001", "missing.sock"))
+		t.Setenv("STUB_RECORD_FILE", stubRecordPath(env.home, "01LATELAUNCH00000001"))
+		ws := launchWorkspace(t, env.home)
+		env.m.mu.Lock()
+		env.m.launchWait = 200 * time.Millisecond
+		env.m.mu.Unlock()
+
+		res, err := env.m.Launch(t.Context(), LaunchRequest{Workspace: ws})
+		require.ErrorIs(t, err, ErrLaunchPending)
+		assert.Positive(t, res.PID) // the caller can follow the child
+		assert.Empty(t, res.SessionID)
+
+		// the detached finalizer binds the row once the record shows
+		require.Eventually(t, func() bool {
+			env.m.mu.Lock()
+			defer env.m.mu.Unlock()
+			return env.m.childBySession["01LATELAUNCH00000001"] != nil
+		}, 5*time.Second, testPoll)
+		row := childRowOf(t, env.cs, "01LATELAUNCH00000001")
+		assert.Equal(t, "01LATELAUNCH00000001", row.SessionID)
+		assert.Contains(t, row.LogPath, "01LATELAUNCH00000001")
+	})
 }
 
 // TestStopAlreadyExited pins stop integration for external sessions: a

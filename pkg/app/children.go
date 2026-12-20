@@ -33,20 +33,24 @@ func (a childStore) DeleteChild(ctx context.Context, id int64) error {
 // spawn facts ride the insert, exit facts the update.
 func childRow(rec fleet.ChildRecord) store.Child {
 	return store.Child{
-		ID:          rec.ID,
-		PID:         rec.PID,
-		SessionID:   rec.SessionID,
-		SessionName: rec.SessionName,
-		Workspace:   rec.Workspace,
-		Argv:        rec.Argv,
-		LogPath:     rec.LogPath,
-		StartedAt:   rec.StartedAt,
-		ExitedAt:    rec.ExitedAt,
-		ExitCode:    rec.ExitCode,
-		ExitNote:    rec.ExitNote,
-		LogTail:     rec.LogTail,
-		Origin:      rec.Origin,
-		Oneshot:     rec.Oneshot,
+		ID:            rec.ID,
+		PID:           rec.PID,
+		SessionID:     rec.SessionID,
+		SessionName:   rec.SessionName,
+		Workspace:     rec.Workspace,
+		Argv:          rec.Argv,
+		LogPath:       rec.LogPath,
+		StartedAt:     rec.StartedAt,
+		ExitedAt:      rec.ExitedAt,
+		ExitCode:      rec.ExitCode,
+		ExitNote:      rec.ExitNote,
+		LogTail:       rec.LogTail,
+		Origin:        rec.Origin,
+		Oneshot:       rec.Oneshot,
+		LaunchMode:    rec.LaunchMode,
+		LaunchTarget:  rec.LaunchTarget,
+		Model:         rec.Model,
+		CommandPrefix: rec.CommandPrefix,
 	}
 }
 
@@ -58,20 +62,24 @@ func (a childStore) Children(ctx context.Context) ([]fleet.ChildRecord, error) {
 	out := make([]fleet.ChildRecord, 0, len(rows))
 	for _, ch := range rows {
 		out = append(out, fleet.ChildRecord{
-			ID:          ch.ID,
-			PID:         ch.PID,
-			SessionID:   ch.SessionID,
-			SessionName: ch.SessionName,
-			Workspace:   ch.Workspace,
-			Argv:        ch.Argv,
-			LogPath:     ch.LogPath,
-			StartedAt:   ch.StartedAt,
-			ExitedAt:    ch.ExitedAt,
-			ExitCode:    ch.ExitCode,
-			ExitNote:    ch.ExitNote,
-			LogTail:     ch.LogTail,
-			Origin:      ch.Origin,
-			Oneshot:     ch.Oneshot,
+			ID:            ch.ID,
+			PID:           ch.PID,
+			SessionID:     ch.SessionID,
+			SessionName:   ch.SessionName,
+			Workspace:     ch.Workspace,
+			Argv:          ch.Argv,
+			LogPath:       ch.LogPath,
+			StartedAt:     ch.StartedAt,
+			ExitedAt:      ch.ExitedAt,
+			ExitCode:      ch.ExitCode,
+			ExitNote:      ch.ExitNote,
+			LogTail:       ch.LogTail,
+			Origin:        ch.Origin,
+			Oneshot:       ch.Oneshot,
+			LaunchMode:    ch.LaunchMode,
+			LaunchTarget:  ch.LaunchTarget,
+			Model:         ch.Model,
+			CommandPrefix: ch.CommandPrefix,
 		})
 	}
 	return out, nil
@@ -281,4 +289,26 @@ func groupRow(g fleet.Group) store.Group {
 		ID: g.ID, Name: g.Name, Color: g.Color,
 		CreatedAt: g.CreatedAt, UpdatedAt: g.UpdatedAt,
 	}
+}
+
+// recoveryStore adapts the SQLite store to fleet's RecoveryStore interface.
+type recoveryStore struct{ st *store.Store }
+
+func (a recoveryStore) LoadRecovery(ctx context.Context) (fleet.RecoveryRecord, bool, error) {
+	rec, ok, err := a.st.LoadRecovery(ctx)
+	return fleet.RecoveryRecord{
+		State: rec.State, CreatedAt: rec.CreatedAt, UpdatedAt: rec.UpdatedAt,
+		ResolvedAt: rec.ResolvedAt, Payload: rec.Payload,
+	}, ok, err
+}
+
+func (a recoveryStore) SaveRecovery(ctx context.Context, rec fleet.RecoveryRecord) error {
+	return a.st.SaveRecovery(ctx, store.Recovery{
+		State: rec.State, CreatedAt: rec.CreatedAt, UpdatedAt: rec.UpdatedAt,
+		ResolvedAt: rec.ResolvedAt, Payload: rec.Payload,
+	})
+}
+
+func (a recoveryStore) RebindSession(ctx context.Context, oldID, newID string) error {
+	return a.st.RebindSession(ctx, oldID, newID)
 }

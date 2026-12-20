@@ -69,11 +69,22 @@ func reaped(cp *childProc) bool {
 	}
 }
 
+// ErrLaunchPending marks a launch whose child outlived the launch window
+// without serving: the process keeps running and binds once it registers.
+var ErrLaunchPending = errors.New("launch still starting")
+
+// launchFinalizeWait bounds how long a timed-out launch keeps polling for its
+// child's socket before leaving the row unbound.
+const launchFinalizeWait = 10 * time.Minute
+
 // Launch spawns one headless ajent session as a child of the service and
 // waits, bounded, for its control socket to appear. The child joins its own
 // process group so it outlives the service, the registry record it writes
 // hands it to the manager for dialing. Nothing after the spawn depends on
-// ctx: bookkeeping always completes, so a child never launches half-known.
+// ctx: bookkeeping always completes, so a child never launches half-known. A
+// child still replaying its transcript at the deadline answers
+// ErrLaunchPending with the pid set, and a detached finalizer binds it once
+// it serves.
 func (m *Manager) Launch(ctx context.Context, req LaunchRequest) (LaunchResult, error) {
 	if !spawnSupported() {
 		return LaunchResult{}, errNoSpawn
@@ -110,6 +121,13 @@ func (m *Manager) Launch(ctx context.Context, req LaunchRequest) (LaunchResult, 
 	defer cancel()
 	sid, err := m.awaitSocket(actx, cp)
 	if err != nil {
+		if errors.Is(err, ErrLaunchPending) {
+			// the row binds once the socket shows, so stop and the listing keep
+			// working for a child that outlived the launch window
+			go m.finishLaunchWhenServing(m.ctx, cp) //nolint:contextcheck // bound to the manager lifecycle, like reapChild
+			return LaunchResult{PID: cp.rec.PID, Workspace: cp.rec.Workspace},
+				fmt.Errorf("launch in %s: %w", norm.Workspace, err)
+		}
 		return LaunchResult{}, fmt.Errorf("launch in %s: %w", norm.Workspace, err)
 	}
 	m.finishLaunch(cp, sid)
@@ -161,11 +179,15 @@ func (m *Manager) spawnLocked(req LaunchRequest) (*childProc, error) {
 	_ = logf.Close()
 
 	rec := ChildRecord{
-		PID:       cmd.Process.Pid,
-		Workspace: req.Workspace,
-		Argv:      req.summary(),
-		LogPath:   path,
-		StartedAt: time.Now(),
+		PID:           cmd.Process.Pid,
+		Workspace:     req.Workspace,
+		Argv:          req.summary(),
+		LogPath:       path,
+		StartedAt:     time.Now(),
+		LaunchMode:    string(req.Mode),
+		LaunchTarget:  req.Target,
+		Model:         req.Model,
+		CommandPrefix: req.CommandPrefix,
 	}
 	if m.childStore != nil {
 		id, err := m.childStore.CreateChild(m.storeCtx, rec)
@@ -286,7 +308,7 @@ func (m *Manager) awaitSocket(ctx context.Context, cp *childProc) (string, error
 			m.log.Debug("discovery while awaiting child failed", "err", err)
 		} else {
 			if i := slices.IndexFunc(live, func(in ctl.Instance) bool {
-				return in.PID == cp.rec.PID && in.SessionID != ""
+				return in.SessionID != "" && cp.rec.spawned(in.PID)
 			}); i >= 0 {
 				return live[i].SessionID, nil
 			}
@@ -300,8 +322,46 @@ func (m *Manager) awaitSocket(ctx context.Context, cp *childProc) (string, error
 				return "", fmt.Errorf("child exited before serving (%s); log tail:\n%s",
 					cp.rec.ExitNote, cp.rec.LogTail)
 			}
-			return "", fmt.Errorf("child did not register within %s; it is still running "+
-				"and joins the fleet when it serves", m.launchWait)
+			return "", fmt.Errorf("%w: child did not register within %s; it is still running "+
+				"and joins the fleet when it serves", ErrLaunchPending, m.launchWait)
+		case <-tick.C:
+		}
+	}
+}
+
+// finishLaunchWhenServing keeps polling discovery for a launched child that
+// outlived its launch window, binding it once its socket shows. The poll ends
+// at the child's exit, the manager's or a bounded wait, whichever comes first.
+func (m *Manager) finishLaunchWhenServing(ctx context.Context, cp *childProc) {
+	deadline := time.NewTimer(launchFinalizeWait)
+	defer deadline.Stop()
+	tick := time.NewTicker(m.awaitPoll)
+	defer tick.Stop()
+	for {
+		m.mu.Lock()
+		bound := cp.rec.SessionID != ""
+		m.mu.Unlock()
+		if bound {
+			return
+		}
+		live, err := m.discover()
+		if err == nil {
+			if i := slices.IndexFunc(live, func(in ctl.Instance) bool {
+				return in.SessionID != "" && cp.rec.spawned(in.PID)
+			}); i >= 0 {
+				m.finishLaunch(cp, live[i].SessionID)
+				m.log.Info("late launch bound", "pid", cp.rec.PID, "session", live[i].SessionID)
+				return
+			}
+		}
+		select {
+		case <-cp.exit:
+			return
+		case <-ctx.Done():
+			return
+		case <-deadline.C:
+			m.log.Warn("late launch never served, row left unbound", "pid", cp.rec.PID)
+			return
 		case <-tick.C:
 		}
 	}
@@ -536,16 +596,18 @@ func (m *Manager) markStopped(cp *childProc, note string) {
 // adopt loads persisted children at startup: running swarm children count as
 // owned again so their seat is force-claimed when they serve, and ones whose
 // pid is provably dead are marked exited. External rows only re-join the
-// listing, with the same dead-pid marking.
-func (m *Manager) adopt(ctx context.Context) {
+// listing, with the same dead-pid marking. The marked rows return unpersisted,
+// so startup records the loss before the exit marks land.
+func (m *Manager) adopt(ctx context.Context) []ChildRecord {
 	if m.childStore == nil {
-		return
+		return nil
 	}
 	rows, err := m.childStore.Children(ctx)
 	if err != nil {
 		m.log.Warn("children re-adoption failed", "err", err)
-		return
+		return nil
 	}
+	var lost []ChildRecord
 	for _, rec := range rows {
 		swarm := rec.spawnedBy() == SpawnedBySwarm
 		running := rec.ExitedAt.IsZero()
@@ -560,7 +622,7 @@ func (m *Manager) adopt(ctx context.Context) {
 				rec.ExitedAt = time.Now()
 				rec.ExitNote = "not running when the service started"
 				rec.LogTail = readTail(rec.LogPath, tailLimit)
-				m.persistChild(rec)
+				lost = append(lost, rec)
 				m.log.Info("child lost across restart", "pid", rec.PID, "session", rec.SessionID)
 			} else if swarm {
 				m.log.Info("re-adopted child", "pid", rec.PID, "session", rec.SessionID)
@@ -582,6 +644,16 @@ func (m *Manager) adopt(ctx context.Context) {
 			m.externals[rec.PID] = rec // retained for the listing alone
 		}
 		m.mu.Unlock()
+	}
+	return lost
+}
+
+// persistLostChildren writes the exit marks adopt gave the dead rows, after
+// the recovery record named the loss so a crash between the two never
+// hides it.
+func (m *Manager) persistLostChildren(lost []ChildRecord) {
+	for _, rec := range lost {
+		m.persistChild(rec)
 	}
 }
 

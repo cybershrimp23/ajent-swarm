@@ -343,7 +343,12 @@ function RowActions({
             <button
               type="button"
               disabled={resumingId !== null}
-              onClick={() => void resume(row.workspace!, row.sessionId)}
+              onClick={() =>
+                void resume(row.workspace!, row.sessionId, {
+                  model: row.model,
+                  commandPrefix: row.commandPrefix,
+                })
+              }
             >
               {resumingId === row.sessionId ? 'Resuming…' : 'Resume'}
             </button>

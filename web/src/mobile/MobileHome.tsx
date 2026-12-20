@@ -180,7 +180,7 @@ function SavedResume({
       setMissing('No recorded workspace for this session; launch manually.')
       return
     }
-    void resume(row.workspace, row.target)
+    void resume(row.workspace, row.target, { model: row.model, commandPrefix: row.commandPrefix })
   }
 
   return (

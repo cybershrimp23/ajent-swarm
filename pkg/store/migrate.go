@@ -94,14 +94,67 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
-	// the chains columns joined already-applied migrations during pre-release, so
-	// the numbered files cannot add them to those databases
-	return s.repairChains(ctx)
+	// the chains columns and the launch tables joined already-applied migrations
+	// during pre-release, so the numbered files cannot add them to those databases
+	if err := s.repairChains(ctx); err != nil {
+		return err
+	}
+	return s.repairLaunch(ctx)
 }
 
-// repairChains adds the chains table's evolved columns when a pre-release
-// database recorded their migrations before the columns existed. Idempotent:
-// a fresh database already carries every one and nothing changes.
+// launchColumns are the children table's structured launch options, written
+// by migration 0008 and repaired by repairLaunch.
+var launchColumns = []struct{ name, decl string }{
+	{"launch_mode", textColumn},
+	{"launch_target", textColumn},
+	{"model", textColumn},
+	{"command_prefix", textColumn},
+}
+
+// textColumn is the shared declaration of a repaired text column.
+const textColumn = `TEXT NOT NULL DEFAULT ''`
+
+// recoveryTable restates migration 0008's recovery body so repairLaunch can
+// create the table alone; the file also carries ALTER statements that cannot
+// replay on a database already carrying their columns.
+const recoveryTable = `CREATE TABLE IF NOT EXISTS recovery (
+    id          INTEGER PRIMARY KEY CHECK (id = 1),
+    state       TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,            -- unix ms the loss was detected
+    updated_at  INTEGER NOT NULL,            -- unix ms of the last write
+    resolved_at INTEGER NOT NULL DEFAULT 0,  -- unix ms the lifecycle settled
+    payload     TEXT NOT NULL DEFAULT '{}'
+)`
+
+// repairLaunch adds the children launch columns and the recovery table when a
+// pre-release database recorded their migrations before the schema carried
+// them. Idempotent: a fresh database already has every one and nothing changes.
+func (s *Store) repairLaunch(ctx context.Context) error {
+	cols, err := s.tableColumns(ctx, "children")
+	if err != nil {
+		return err
+	}
+	if len(cols) > 0 { // no children table, migrations own its creation
+		for _, col := range launchColumns {
+			if _, ok := cols[col.name]; ok {
+				continue
+			}
+			if _, err := s.db.ExecContext(ctx,
+				`ALTER TABLE children ADD COLUMN `+col.name+` `+col.decl); err != nil {
+				return fmt.Errorf("repair children %s: %w", col.name, err)
+			}
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, recoveryTable); err != nil {
+		return fmt.Errorf("repair recovery: %w", err)
+	}
+	return nil
+}
+
+// repairChains adds the chains table's evolved columns and the session
+// rebinds table when a pre-release database recorded their migrations before
+// the schema carried them. Idempotent: a fresh database already carries every
+// one and nothing changes.
 func (s *Store) repairChains(ctx context.Context) error {
 	cols, err := s.tableColumns(ctx, "chains")
 	if err != nil {
@@ -111,10 +164,12 @@ func (s *Store) repairChains(ctx context.Context) error {
 		return nil // no chains table, migrations own its creation
 	}
 	for _, col := range []struct{ name, decl string }{
-		{"command", `TEXT NOT NULL DEFAULT ''`},
+		{"command", textColumn},
 		{"stop_parent", `INTEGER NOT NULL DEFAULT 0`},
-		{"mark", `TEXT NOT NULL DEFAULT ''`},
+		{"mark", textColumn},
 		{"final_at", `INTEGER NOT NULL DEFAULT 0`},
+		{"composed", textColumn},
+		{"final_attempt", `INTEGER NOT NULL DEFAULT 0`},
 	} {
 		if _, ok := cols[col.name]; ok {
 			continue
@@ -123,6 +178,14 @@ func (s *Store) repairChains(ctx context.Context) error {
 			`ALTER TABLE chains ADD COLUMN `+col.name+` `+col.decl); err != nil {
 			return fmt.Errorf("repair chains %s: %w", col.name, err)
 		}
+	}
+	// restated from migration 0008, replay-safe
+	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS session_rebinds (
+    old_id TEXT PRIMARY KEY,
+    new_id TEXT NOT NULL,
+    at     INTEGER NOT NULL             -- unix ms the rebind landed
+    )`); err != nil {
+		return fmt.Errorf("repair session_rebinds: %w", err)
 	}
 	return nil
 }

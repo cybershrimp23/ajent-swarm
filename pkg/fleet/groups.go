@@ -612,7 +612,9 @@ func (m *Manager) pruneGroupsLocked() {
 }
 
 // pruneGroupsWithLocked is pruneGroupsLocked over a listing snapshot the
-// caller read under the same lock hold. mu must be held.
+// caller read under the same lock hold. A member awaiting recovery keeps its
+// group alive, so a session resumed later finds its color where it left it. mu
+// must be held.
 func (m *Manager) pruneGroupsWithLocked(listed, live map[string]bool) {
 	if len(m.groups) == 0 {
 		return
@@ -620,13 +622,39 @@ func (m *Manager) pruneGroupsWithLocked(listed, live map[string]bool) {
 	settled := m.groupsAdopted.Load()
 	for id, run := range m.groups {
 		alive := slices.ContainsFunc(run.g.Members, func(member string) bool {
-			return live[member] || (!settled && !listed[member])
+			return live[member] || (!settled && !listed[member]) || m.lostLocked(member)
 		})
 		if !alive {
 			m.unregisterGroupLocked(id)
 			m.dropGroupLocked(id)
 		}
 	}
+}
+
+// rebindGroupMemberLocked moves one session's group membership onto another
+// id, the registry side of a recreated session's rebind. A membership the new
+// id already carries gives way. mu must be held.
+func (m *Manager) rebindGroupMemberLocked(oldID, newID string) {
+	if _, grouped := m.groupOf[newID]; grouped {
+		m.dropMemberLocked(newID)
+	}
+	gid := m.groupOf[oldID]
+	if gid == "" {
+		return
+	}
+	run := m.groups[gid]
+	delete(m.groupOf, oldID)
+	if run == nil {
+		return
+	}
+	delete(run.members, oldID)
+	run.g.Members = slices.DeleteFunc(run.g.Members, func(id string) bool { return id == oldID })
+	run.members[newID] = struct{}{}
+	m.groupOf[newID] = gid
+	run.g.Members = append(run.g.Members, newID)
+	slices.Sort(run.g.Members)
+	run.g.UpdatedAt = time.Now().UnixMilli()
+	m.persistGroupLocked(run.g)
 }
 
 // inheritChainGroup moves the child and its chain descendants into the

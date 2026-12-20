@@ -109,6 +109,11 @@ type Options struct {
 	// GroupStore persists the session group registry, so groups survive
 	// service restarts. nil keeps groups ephemeral.
 	GroupStore GroupStore
+
+	// RecoveryStore persists the startup recovery record, so sessions lost
+	// across a restart are offered for rebuild with their chains held. nil
+	// disables detection and chains fail on dead endpoints as they always did.
+	RecoveryStore RecoveryStore
 }
 
 // Manager tracks every live ajent instance and owns its actors' lifecycles.
@@ -123,22 +128,23 @@ type Manager struct {
 	optsOwned       func(ctl.Instance) bool
 	discover        func() ([]ctl.Instance, error)
 
-	bin          string
-	childrenDir  string
-	childStore   ChildStore
-	killOnExit   bool
-	launchWait   time.Duration
-	awaitPoll    time.Duration
-	exitGrace    time.Duration
-	termGrace    time.Duration
-	noNaming     bool
-	titleStore   TitleStore
-	settingStore SettingsStore
-	recallStore  RecallStore
-	ackStore     AckStore
-	chainStore   ChainStore
-	parkStore    ParkStore
-	groupStore   GroupStore
+	bin           string
+	childrenDir   string
+	childStore    ChildStore
+	killOnExit    bool
+	launchWait    time.Duration
+	awaitPoll     time.Duration
+	exitGrace     time.Duration
+	termGrace     time.Duration
+	noNaming      bool
+	titleStore    TitleStore
+	settingStore  SettingsStore
+	recallStore   RecallStore
+	ackStore      AckStore
+	chainStore    ChainStore
+	parkStore     ParkStore
+	groupStore    GroupStore
+	recoveryStore RecoveryStore
 
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -173,6 +179,9 @@ type Manager struct {
 	dialogAcks      map[dialogAckKey]struct{} // cached settled dialogs, mirrored from AckStore
 	turnAcks        map[string]int64          // cached acknowledged turn ends, mirrored from AckStore
 	releaseFloors   map[string]time.Time      // provider -> newest release instant, "" unattributed
+	recovery        *recoveryRun              // the startup rebuild, nil when nothing is lost
+	recoveredAt     map[string]int64          // session id -> unix ms a lost session came back
+	recoveredKept   map[string]struct{}       // lost sessions that kept their transcript
 
 	noticeMu    sync.Mutex             // guards the notice sinks below
 	noticeNext  int64                  // broadcast sink registration counter
@@ -210,6 +219,7 @@ func New(opts Options) *Manager {
 		chainStore:      opts.ChainStore,
 		parkStore:       opts.ParkStore,
 		groupStore:      opts.GroupStore,
+		recoveryStore:   opts.RecoveryStore,
 		actors:          make(map[actorKey]*sessionActor),
 		subs:            make(map[int64]*subscription),
 		bySession:       make(map[string]map[int64]*subscription),
@@ -229,6 +239,8 @@ func New(opts Options) *Manager {
 		dialogAcks:      make(map[dialogAckKey]struct{}),
 		turnAcks:        make(map[string]int64),
 		releaseFloors:   make(map[string]time.Time),
+		recoveredAt:     make(map[string]int64),
+		recoveredKept:   make(map[string]struct{}),
 		noticeSinks:     make(map[int64]func([]byte)),
 	}
 	if m.optsOwned == nil {
@@ -254,12 +266,25 @@ func (m *Manager) ownedInstance(inst ctl.Instance) bool {
 		return true
 	}
 	m.mu.Lock()
-	cp := m.children[inst.PID]
+	cp := m.spawnedChildLocked(inst.PID)
 	m.mu.Unlock()
 	// the seat is claimed only for a process swarm provably spawned, never
 	// for one that merely inherited a dead child's pid
 	_, ok := m.liveChild(cp)
 	return ok
+}
+
+// spawnedChildLocked answers the child row whose spawn runs the process at
+// pid: the spawned pid itself, or a command prefix's process inside its
+// group. mu must be held.
+func (m *Manager) spawnedChildLocked(pid int) *childProc {
+	if cp, ok := m.children[pid]; ok {
+		return cp
+	}
+	if leader := groupLeader(pid); leader > 0 && leader != pid {
+		return m.children[leader]
+	}
+	return nil
 }
 
 // Start begins watching the registry until Stop.
@@ -281,7 +306,11 @@ func (m *Manager) Start(ctx context.Context) {
 	if m.parkStore != nil {
 		m.loadParks(ctx)
 	}
-	m.adopt(ctx)
+	// the loss is recorded before its exit marks persist, so a crash between
+	// the two never hides a session that was running when the service stopped
+	lost := m.adopt(ctx)
+	m.detectRecovery(ctx, lost)
+	m.persistLostChildren(lost)
 	if m.chainStore != nil {
 		m.restoreChains(ctx)
 	}
@@ -381,6 +410,8 @@ func (m *Manager) diff() error {
 			unrecorded = append(unrecorded, inst)
 		}
 	}
+	// a lost session back in discovery counts as recovered, whatever resumed it
+	recovered := m.noteRecoveredLocked(starting)
 	rebinds := make(map[string][]*subscription)
 	for sessionID, set := range m.bySession {
 		orphans := bulk.SliceFilter(func(sub *subscription) bool { return sub.hostKey == (actorKey{}) },
@@ -397,6 +428,9 @@ func (m *Manager) diff() error {
 			sub.fireDrop()
 		}
 	}
+
+	// the held chains wait on chainEditMu, never on this pass's lock
+	m.releaseRecovered(recovered)
 
 	for _, inst := range unrecorded {
 		m.retainExternal(inst)
@@ -447,9 +481,10 @@ func (m *Manager) diff() error {
 }
 
 // recordedLocked reports whether a child record already covers the pid, so
-// first-sighting retention can skip it. mu must be held.
+// first-sighting retention can skip it. A command prefix's serving process
+// resolves to its spawn's row. mu must be held.
 func (m *Manager) recordedLocked(pid int) bool {
-	if _, ok := m.children[pid]; ok {
+	if m.spawnedChildLocked(pid) != nil {
 		return true
 	}
 	_, ok := m.externals[pid]
@@ -764,6 +799,11 @@ func (m *Manager) Sessions() []Status {
 			decorateChild(st, rec) // an actor keeps only its own spawn facts
 			continue
 		}
+		// a command prefix's serving process is not the spawned pid, the actor
+		// row still takes its spawn facts through the process group
+		if decorateSpawned(rows, rec) {
+			continue
+		}
 		// its session has a row already: the live actor or an earlier record
 		if _, ok := tracked[rec.SessionID]; ok {
 			continue
@@ -975,9 +1015,31 @@ func decorateChild(st *Status, rec ChildRecord) {
 	st.LogPath = rec.LogPath
 	st.ExitCode = rec.ExitCode
 	st.LogTail = rec.LogTail
+	st.LaunchMode = rec.LaunchMode
+	st.LaunchTarget = rec.LaunchTarget
+	st.CommandPrefix = rec.CommandPrefix
+	if st.Model == "" {
+		st.Model = rec.Model // an ended row keeps the model it launched with
+	}
 	if !rec.ExitedAt.IsZero() {
 		st.ExitedAt = rec.ExitedAt.UnixMilli()
 	}
+}
+
+// decorateSpawned folds one running swarm record's spawn facts onto the
+// actor row serving its session from inside the spawn's process group, the
+// shape a command prefix launches, reporting whether a row took them.
+func decorateSpawned(rows []*Status, rec ChildRecord) bool {
+	if !rec.ExitedAt.IsZero() || rec.spawnedBy() != SpawnedBySwarm {
+		return false // only a running spawn can lead a live instance's group
+	}
+	for _, st := range rows {
+		if st.SessionID == rec.SessionID && rec.spawned(st.PID) {
+			decorateChild(st, rec)
+			return true
+		}
+	}
+	return false
 }
 
 // childStatus renders a child no actor tracks: reaped ones keep their exit

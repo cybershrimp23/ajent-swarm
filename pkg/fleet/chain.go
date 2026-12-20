@@ -104,8 +104,15 @@ type Chain struct {
 	State       string `json:"state"`
 	Reason      string `json:"reason,omitempty"` // failure cause
 	Mark        string `json:"mark,omitempty"`   // the final prompt's committed entry id
-	CreatedAt   int64  `json:"createdAt"`        // unix milliseconds
-	UpdatedAt   int64  `json:"updatedAt"`        // unix milliseconds
+	// Composed is the child line collected at handoff, kept so a delivery
+	// completes without its parent. FinalAttempt counts the final prompt's
+	// submits, so a prompt that runs again never rebinds the entry of an
+	// earlier attempt. Neither rides the wire, both empty on rows written
+	// before the columns existed.
+	Composed     string `json:"-"`
+	FinalAttempt int    `json:"-"`
+	CreatedAt    int64  `json:"createdAt"` // unix milliseconds
+	UpdatedAt    int64  `json:"updatedAt"` // unix milliseconds
 }
 
 // ChainParams names one chain's prompts and its optional command, the parent
@@ -127,9 +134,18 @@ type chainRun struct {
 	prepared   string // the child line with the command block folded in, empty until delivery
 	refusedAt  int64  // unix ms the last retryable refusal landed
 	restoredAt int64  // unix ms the pump re-armed after a restart, 0 live
+	held       bool   // no pump while an endpoint awaits recovery, cancel and done stay inert
 	cancel     context.CancelFunc
 	done       chan struct{} // closed when the pump goroutine exits
 }
+
+// heldChainDone is the closed channel a held run answers with, so every pump
+// stop returns at once.
+var heldChainDone = func() chan struct{} {
+	done := make(chan struct{})
+	close(done)
+	return done
+}()
 
 // nextChainSeqLocked hands out the next registry insertion number, restored
 // chains keep their stored order. mu must be held.
@@ -150,10 +166,25 @@ func chainTerminal(state string) bool {
 // chainLive reports whether the state still carries a pump.
 func chainLive(state string) bool { return !chainTerminal(state) }
 
-// chainFinalPendingID names the pending id a final prompt submits under, the
-// id its committed entry carries so collection rebinds to that entry alone.
-func chainFinalPendingID(chainID string) string {
-	return "chain-" + chainID
+// chainFinalPendingID names the pending id a final prompt submits under. The
+// first attempt of a chain takes the bare id, the one every transcript
+// recorded before attempts were counted carries; a re-run appends its attempt
+// number, so it never rebinds the entry of an earlier attempt.
+func chainFinalPendingID(chainID string, attempt int) string {
+	if attempt <= 1 {
+		return "chain-" + chainID
+	}
+	return fmt.Sprintf("chain-%s-%d", chainID, attempt)
+}
+
+// chainFinalNextAttemptLocked reads the pending id the final submit takes: the
+// record's current attempt, already persisted, so a crash between the entry
+// committing and the state update still resolves to it. mu must be held.
+func (m *Manager) chainFinalNextAttemptLocked(snap *chainSnap) string {
+	if run := m.chains[snap.ch.ID]; run != nil && chainLive(run.ch.State) {
+		return chainFinalPendingID(snap.ch.ID, run.ch.FinalAttempt)
+	}
+	return ""
 }
 
 // CreateChain validates and registers one chain, then starts its pump and
@@ -225,7 +256,7 @@ func (m *Manager) CreateChain(ctx context.Context, parent, child string, p Chain
 	m.persistChainLocked(run.ch)
 	created := run.ch
 	//nolint:contextcheck // pumps ride the manager context, never the request
-	m.startPumpLocked(m.ctx, run)
+	m.armChainLocked(m.ctx, run)
 	m.mu.Unlock()
 
 	// the chain's link joins or opens a session group; a group write failure
@@ -326,10 +357,18 @@ func (m *Manager) UpdateChain(ctx context.Context, id string, p ChainParams) (Ch
 		m.mu.Unlock()
 		return Chain{}, ErrChainEditing // the final prompt already runs
 	}
-	if run.ch.State != ChainFinal && p.FinalPrompt != "" &&
+	if run.ch.State != ChainFinal && p.FinalPrompt != "" && !run.held &&
 		m.actorForLocked(run.ch.ParentID) == nil {
+		// a held chain already waits on a lost parent, its pump submits once the
+		// parent is back
 		m.mu.Unlock()
 		return Chain{}, ErrChainParentGone
+	}
+	if run.held {
+		// no pump runs to stop, the edit lands in place and the release arms it
+		m.applyChainEditLocked(run, p)
+		m.mu.Unlock()
+		return run.ch, nil
 	}
 	run.cancel() // stop the pump before the edit, an in-flight submit settles first
 	m.mu.Unlock()
@@ -347,6 +386,16 @@ func (m *Manager) UpdateChain(ctx context.Context, id string, p ChainParams) (Ch
 	if run.ch.State == ChainFinal && p.FinalPrompt != run.ch.FinalPrompt {
 		return Chain{}, ErrChainEditing
 	}
+	m.applyChainEditLocked(run, p)
+	//nolint:contextcheck // pumps ride the manager context, never the request
+	m.startPumpLocked(m.ctx, run)
+	return run.ch, nil
+}
+
+// applyChainEditLocked writes one prompt edit onto a run: the child prompt,
+// command and stop flag always, the final prompt and its progress only while
+// the chain still waits. mu must be held.
+func (m *Manager) applyChainEditLocked(run *chainRun, p ChainParams) {
 	run.ch.ChildPrompt = p.ChildPrompt
 	run.ch.Command = p.Command
 	run.ch.StopParent = p.StopParent
@@ -360,9 +409,6 @@ func (m *Manager) UpdateChain(ctx context.Context, id string, p ChainParams) (Ch
 	// restoredAt survives an edit: recovery still owes the endpoints the
 	// adoption grace after a restart
 	m.persistChainLocked(run.ch)
-	//nolint:contextcheck // pumps ride the manager context, never the request
-	m.startPumpLocked(m.ctx, run)
-	return run.ch, nil
 }
 
 // pausedChains holds the pumps a session stop parked: their records stay
@@ -577,9 +623,11 @@ func (m *Manager) restoreChains(ctx context.Context) {
 			continue
 		}
 		if chainTerminal(row.State) {
-			if row.State == ChainDone && row.StopParent {
+			if row.State == ChainDone && row.StopParent && !m.lostLocked(row.ParentID) {
 				// the delivered stop-parent outlives the restart, it fires once
-				// adoption settles and no restored sibling still feeds the parent
+				// adoption settles and no restored sibling still feeds the parent.
+				// A lost parent dropped its stop: its process already ended, and
+				// a session the operator brings back must not stop on arrival.
 				m.pendingStops[row.ParentID] = row.ID
 			}
 			//nolint:contextcheck // row deletion rides the store context
@@ -596,8 +644,10 @@ func (m *Manager) restoreChains(ctx context.Context) {
 		run := &chainRun{seq: m.nextChainSeqLocked(), ch: *row, restoredAt: now}
 		m.chains[ch.ID] = run
 		//nolint:contextcheck // pumps ride the manager context, never the caller's
-		m.startPumpLocked(m.ctx, run)
-		rearmed++
+		m.armChainLocked(m.ctx, run)
+		if !run.held {
+			rearmed++
+		}
 	}
 	m.mu.Unlock()
 	if rearmed > 0 {
@@ -725,8 +775,12 @@ func foldChainFacts(f *digestFacts, fold chainFold) {
 	f.ChainFailure = fold.failure
 }
 
-// startPumpLocked spawns one chain's tick loop. mu must be held.
+// startPumpLocked spawns one chain's tick loop, a held run keeps no pump
+// until its release. mu must be held.
 func (m *Manager) startPumpLocked(ctx context.Context, run *chainRun) {
+	if run.held {
+		return
+	}
 	run.done = make(chan struct{})
 	if ctx == nil || ctx.Err() != nil {
 		close(run.done) // a stopping manager never starts a pump
@@ -737,6 +791,25 @@ func (m *Manager) startPumpLocked(ctx context.Context, run *chainRun) {
 	run.cancel = cancel
 	m.wg.Add(1)
 	go m.runChain(pctx, run)
+}
+
+// armChainLocked starts a live run's pump, or holds it while one of its
+// endpoints awaits recovery. mu must be held.
+func (m *Manager) armChainLocked(ctx context.Context, run *chainRun) {
+	if m.lostLocked(run.ch.ParentID) || m.lostLocked(run.ch.ChildID) {
+		holdChainLocked(run)
+		return
+	}
+	m.startPumpLocked(ctx, run)
+}
+
+// holdChainLocked parks a live run without a pump: its cancel is inert and its
+// done channel already closed, so every stop, pause and edit path returns at
+// once and nothing restarts it before the release. mu must be held.
+func holdChainLocked(run *chainRun) {
+	run.held = true
+	run.cancel = func() {}
+	run.done = heldChainDone
 }
 
 // runChain ticks one chain until it lands terminally, its record stays for
@@ -907,6 +980,19 @@ func chainInReview(st *Status, since int64) bool {
 	return !chainHeld(st) && st.LastTurnEnd > 0 && st.LastTurnEnd >= since
 }
 
+// chainParentReview reports whether a bare chain's parent reached review. A
+// parent that came back from a lost session owes a turn end observed after
+// its recovery, so the recorded pre-crash conversation never releases it: the
+// session must become active and stop again. Otherwise a restored actor loses
+// the live turn-end stamp, so an idle restored parent with recorded
+// conversation stands in for that review point.
+func (m *Manager) chainParentReview(ctx context.Context, snap *chainSnap, st *Status) bool {
+	if since := m.recoveredSince(snap.ch.ParentID); since != 0 {
+		return chainInReview(st, since)
+	}
+	return m.chainBareReview(ctx, snap, st)
+}
+
 // chainBareReview reports whether a bare chain's parent reached review. A
 // restored actor loses the live turn-end stamp, so an idle restored parent
 // with recorded conversation stands in for that review point.
@@ -944,17 +1030,26 @@ func (m *Manager) chainRecordedReview(ctx context.Context, sessionID string) boo
 // chainWaiting runs the parent gates, then either submits the final prompt,
 // or composes the bare child prompt when no final prompt was asked for: only
 // a final prompt's answer rides the child's line, never the parent's latest
-// response on its own. A bare chain waits for the parent's own review point
+// chat. A parent awaiting recovery holds the chain at its gates, since a lost
+// session is no exit. A bare chain waits for the parent's own review point
 // too, and a recorded parent that already left releases one.
 func (m *Manager) chainWaiting(ctx context.Context, snap *chainSnap) bool {
 	ch := &snap.ch
-	if snap.restoredAt != 0 && ch.FinalPrompt != "" {
-		// the recorded final submit may already have landed before the restart
-		if entry, landed := m.chainFindQueueID(ctx, ch.ParentID, chainFinalPendingID(ch.ID)); landed {
+	if m.lostSession(ch.ParentID) {
+		return true // the parent owes its part once it comes back, a lost session is no exit
+	}
+	// the recorded final submit may already have landed before the restart. A
+	// recreated parent lost that transcript and runs its prompt again; a
+	// resumed one keeps it, so the entry binds as it stands.
+	if snap.restoredAt != 0 && ch.FinalPrompt != "" &&
+		(m.recoveredSince(ch.ParentID) == 0 || m.recoveredResumed(ch.ParentID)) {
+		if entry, landed := m.chainFinalLanded(ctx, snap); landed {
 			m.chainBindFinal(snap, entry)
 			return true
 		}
-		if m.chainAdopting(snap) {
+		// a resumed parent's transcript is already on disk, so a missing entry
+		// is a fact rather than a replay still settling
+		if m.chainAdopting(snap) && !m.recoveredResumed(ch.ParentID) {
 			return true // entry facts may still be settling
 		}
 	}
@@ -980,7 +1075,7 @@ func (m *Manager) chainWaiting(ctx context.Context, snap *chainSnap) bool {
 			m.chainFail(snap, "parent exited")
 			return false
 		}
-		if !m.chainBareReview(ctx, snap, st) {
+		if !m.chainParentReview(ctx, snap, st) {
 			return true // the parent has not reached a review point yet
 		}
 		// no response rides along, the child's line is its prompt alone
@@ -1001,8 +1096,14 @@ func (m *Manager) chainWaiting(ctx context.Context, snap *chainSnap) bool {
 	// stamped before the submit: the turn end this submit starts must never
 	// read as older than the review point it owes
 	at := time.Now().UnixMilli()
+	m.mu.Lock()
+	pending := m.chainFinalNextAttemptLocked(snap)
+	m.mu.Unlock()
+	if pending == "" {
+		return false // the chain landed while this tick held its snapshot
+	}
 	err := m.SubmitTracked(ctx, ch.ParentID, ctl.SubmitParams{
-		Line: ch.FinalPrompt, PendingID: chainFinalPendingID(ch.ID),
+		Line: ch.FinalPrompt, PendingID: pending,
 	})
 	if err != nil {
 		if chainRetryable(err) {
@@ -1039,16 +1140,63 @@ func (m *Manager) chainFinalSubmitted(snap *chainSnap, at int64) {
 // chainFinalReview reports whether the final turn reached its review point.
 // A restored actor can lose the live turn-end fact while its transcript still
 // proves the final answer landed, so a committed answer after the mark stands
-// in for the review event after a restart.
+// in for the review event after a restart. A parent that came back resumed
+// keeps that transcript, so the same evidence applies; one that was recreated
+// owes a fresh turn end instead.
 func (m *Manager) chainFinalReview(ctx context.Context, snap *chainSnap, st *Status) bool {
 	if st == nil || chainInReview(st, snap.ch.FinalAt) {
 		return true
 	}
-	if snap.restoredAt == 0 {
-		return false
+	if snap.restoredAt == 0 || m.recoveredRecreated(snap.ch.ParentID) {
+		return false // a live chain, or a recreated parent, owes a live turn end
 	}
 	_, ok := m.collectResponse(ctx, snap.ch.ParentID, snap.ch.Mark)
 	return ok
+}
+
+// chainFinalStalled reports whether a resumed parent's recorded final turn
+// left no answer to hand off and no live turn is running to earn one, so the
+// prompt runs again instead of the chain waiting on a turn that never comes.
+func (m *Manager) chainFinalStalled(ctx context.Context, snap *chainSnap, st *Status) bool {
+	if snap.ch.Mark == "" || !m.recoveredResumed(snap.ch.ParentID) {
+		return false
+	}
+	if st != nil && (st.Running || chainHeld(st)) {
+		return false // the answer may still land
+	}
+	_, ok := m.collectResponse(ctx, snap.ch.ParentID, snap.ch.Mark)
+	return !ok
+}
+
+// chainFinalLanded finds the committed entry of the final submit's current
+// attempt. A re-run takes its own id, so it never rebinds the entry of an
+// earlier attempt; a row from before attempts were counted reads as the
+// first one.
+func (m *Manager) chainFinalLanded(ctx context.Context, snap *chainSnap) (ctl.Entry, bool) {
+	return m.chainFindQueueID(ctx, snap.ch.ParentID,
+		chainFinalPendingID(snap.ch.ID, snap.ch.FinalAttempt))
+}
+
+// chainResetFinal returns a live chain to waiting so its final prompt runs
+// again: the answer its collected turn owed is gone, and nothing live will
+// produce it.
+func (m *Manager) chainResetFinal(snap *chainSnap, reason string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	run := m.chains[snap.ch.ID]
+	if run == nil || !chainLive(run.ch.State) {
+		return
+	}
+	run.ch.State = ChainWaiting
+	run.ch.Mark, run.ch.FinalAt = "", 0
+	// the next attempt takes a fresh id, so the entry that earned no answer
+	// never reads as the re-run's own
+	run.ch.FinalAttempt++
+	run.ch.Composed, run.ch.Reason = "", reason
+	run.composed, run.prepared = "", ""
+	run.ch.UpdatedAt = time.Now().UnixMilli()
+	m.persistChainLocked(run.ch)
+	snap.ch = run.ch
 }
 
 // chainFinalWait binds the final submit to its committed entry, then waits
@@ -1059,7 +1207,7 @@ func (m *Manager) chainFinalReview(ctx context.Context, snap *chainSnap, st *Sta
 func (m *Manager) chainFinalWait(ctx context.Context, snap *chainSnap) bool {
 	ch := &snap.ch
 	if ch.Mark == "" {
-		entry, landed := m.chainFindQueueID(ctx, ch.ParentID, chainFinalPendingID(ch.ID))
+		entry, landed := m.chainFinalLanded(ctx, snap)
 		if !landed {
 			if m.chainAdopting(snap) {
 				return true // entry facts may still be settling
@@ -1076,6 +1224,9 @@ func (m *Manager) chainFinalWait(ctx context.Context, snap *chainSnap) bool {
 	}
 	st := m.liveStatus(ch.ParentID)
 	if !m.chainFinalReview(ctx, snap, st) {
+		if m.chainFinalStalled(ctx, snap, st) {
+			m.chainResetFinal(snap, "final answer lost with its session, prompt runs again")
+		}
 		return true // the final turn still owes its answer or its review point
 	}
 	if st == nil {
@@ -1102,10 +1253,13 @@ func (m *Manager) chainFinalWait(ctx context.Context, snap *chainSnap) bool {
 func (m *Manager) chainHandoff(ctx context.Context, snap *chainSnap) bool {
 	ch := &snap.ch
 	if ch.Mark == "" { // a restored handoff rebinds to its final entry
-		entry, landed := m.chainFindQueueID(ctx, ch.ParentID, chainFinalPendingID(ch.ID))
+		entry, landed := m.chainFinalLanded(ctx, snap)
 		if !landed {
 			if m.chainAdopting(snap) {
 				return true
+			}
+			if m.lostSession(ch.ParentID) {
+				return true // the parent owes its final turn once it comes back
 			}
 			if m.liveStatus(ch.ParentID) == nil {
 				m.chainFail(snap, "parent exited")
@@ -1116,14 +1270,22 @@ func (m *Manager) chainHandoff(ctx context.Context, snap *chainSnap) bool {
 		}
 		m.chainBindMark(snap, entry)
 	}
-	if st := m.liveStatus(ch.ParentID); !m.chainFinalReview(ctx, snap, st) {
+	st := m.liveStatus(ch.ParentID)
+	if !m.chainFinalReview(ctx, snap, st) {
+		if m.chainFinalStalled(ctx, snap, st) {
+			m.chainResetFinal(snap, "final answer lost with its session, prompt runs again")
+		}
 		return true // a restored turn still owes its review point
 	}
 	response, ok := m.collectResponse(ctx, ch.ParentID, ch.Mark)
 	if !ok {
-		// a restored handoff whose turn still runs waits for its answer, a
-		// turn that already ended without text failed to earn one
-		if st := m.liveStatus(ch.ParentID); st != nil && chainHeld(st) {
+		// a restored turn still running waits for its answer, a turn that
+		// already ended without text failed to earn one
+		if st != nil && chainHeld(st) {
+			return true
+		}
+		if m.chainFinalStalled(ctx, snap, st) {
+			m.chainResetFinal(snap, "final answer lost with its session, prompt runs again")
 			return true
 		}
 		m.chainFail(snap, "nothing to hand off")
@@ -1149,6 +1311,10 @@ func (m *Manager) chainLineLanded(ctx context.Context, ch *Chain) bool {
 func (m *Manager) chainDelivering(ctx context.Context, snap *chainSnap) bool {
 	ch := &snap.ch
 	a := m.route(ch.ChildID)
+	if a == nil && m.lostSession(ch.ChildID) {
+		// the child owes its line once it comes back, a lost session is no exit
+		return true
+	}
 	if a == nil {
 		// the line may have landed before the child left: its recorded
 		// transcript closes the chain done without a live actor
@@ -1184,6 +1350,9 @@ func (m *Manager) chainDelivering(ctx context.Context, snap *chainSnap) bool {
 	var composed, prepared string
 	if run := m.chains[ch.ID]; run != nil {
 		composed, prepared = run.composed, run.prepared
+		if composed == "" {
+			composed = run.ch.Composed // a restored run finds its line on the row
+		}
 	}
 	m.mu.Unlock()
 	if composed == "" {
@@ -1531,12 +1700,15 @@ func chainLine(response, childPrompt string) string {
 	return chainLineHeader + "\n" + response + chainLineSep + childPrompt
 }
 
-// chainCompose records the child's line and moves the chain to delivering.
+// chainCompose records the child's line and moves the chain to delivering. The
+// line persists with the record, so a delivery survives a restart without its
+// parent.
 func (m *Manager) chainCompose(snap *chainSnap, composed string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if run := m.chains[snap.ch.ID]; run != nil && chainLive(run.ch.State) {
 		run.composed = composed
+		run.ch.Composed = composed
 		run.ch.State = ChainDelivering
 		run.ch.UpdatedAt = time.Now().UnixMilli()
 		m.persistChainLocked(run.ch)
@@ -1653,6 +1825,8 @@ func (m *Manager) landChainLocked(run *chainRun, state, reason string) {
 	run.ch.State = state
 	run.ch.Reason = reason
 	run.ch.UpdatedAt = time.Now().UnixMilli()
+	run.ch.Composed = "" // a landed record owes no delivery
+	run.held = false     // a terminal record owes no release
 	m.persistChainLocked(run.ch)
 	if state == ChainFailed {
 		m.log.Warn("chain failed", "chain", run.ch.ID, "parent", run.ch.ParentID,
@@ -1679,6 +1853,8 @@ func (m *Manager) cascadeChainsLocked(parentID, state, reason string) {
 		run.ch.State = state
 		run.ch.Reason = reason
 		run.ch.UpdatedAt = time.Now().UnixMilli()
+		run.ch.Composed = ""
+		run.held = false
 		m.persistChainLocked(run.ch)
 		m.log.Info("chain broken by its upstream link", "chain", run.ch.ID,
 			"parent", run.ch.ParentID, "child", run.ch.ChildID, "reason", reason)
