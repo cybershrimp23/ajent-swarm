@@ -64,6 +64,7 @@ func TestHub(t *testing.T) {
 	t.Parallel()
 
 	t.Run("coalesces_delta_bursts", func(t *testing.T) {
+		t.Parallel()
 		sub, out, _ := newTestSub(t, "s1")
 
 		const bursts = 50
@@ -76,12 +77,27 @@ func TestHub(t *testing.T) {
 		})
 		sub.publish(appended, mustJSON(EventFrame{Type: FrameEvent, SessionID: "s1", Event: appended}))
 
-		merged := readFrame(t, out)
-		require.Equal(t, FrameEvent, merged.env.Type)
-		var mergedDelta ctl.TextData
-		require.NoError(t, json.Unmarshal(merged.env.Event.Data, &mergedDelta))
-		assert.Len(t, []rune(mergedDelta.Delta), bursts)      // every delta merged
-		assert.Equal(t, uint64(bursts), merged.env.Event.Seq) // the highest seq survives
+		// the burst coalesces into one frame on a fast writer, but the window
+		// may legitimately fire mid-burst under load: every pre-append frame is
+		// a merged delta batch, the batches join to the full burst in order
+		var mergedRunes int
+		var lastSeq uint64
+		for {
+			merged := readFrame(t, out)
+			require.Equal(t, FrameEvent, merged.env.Type)
+			require.Equal(t, ctl.EventTextDelta, merged.env.Event.Name)
+			var mergedDelta ctl.TextData
+			require.NoError(t, json.Unmarshal(merged.env.Event.Data, &mergedDelta))
+			mergedRunes += len([]rune(mergedDelta.Delta))
+			require.LessOrEqual(t, merged.env.Event.Seq, uint64(bursts))
+			require.Greater(t, merged.env.Event.Seq, lastSeq) // batches stay in order
+			lastSeq = merged.env.Event.Seq
+			if mergedRunes == bursts {
+				require.Equal(t, uint64(bursts), lastSeq) // the highest seq survives
+				break
+			}
+			require.Less(t, mergedRunes, bursts) // no invented or repeated deltas
+		}
 
 		verbatim := readFrame(t, out)
 		require.Equal(t, FrameEvent, verbatim.env.Type)

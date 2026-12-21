@@ -95,11 +95,13 @@ func recallFleet(t *testing.T, rs *fakeRecallStore) (*Manager, *fleettest.Stub) 
 	t.Helper()
 	home := testutil.IsolateHome(t)
 	m := New(Options{
-		Log:          testLogger(),
-		PollInterval: testPoll,
-		BackoffBase:  testBackoff,
-		BackoffMax:   testBackoffHi,
-		RecallStore:  rs,
+		Discover:      discoverAt(home),
+		SavedSessions: savedAt(home),
+		Log:           testLogger(),
+		PollInterval:  testPoll,
+		BackoffBase:   testBackoff,
+		BackoffMax:    testBackoffHi,
+		RecallStore:   rs,
 	})
 	m.Start(t.Context())
 	t.Cleanup(m.Stop)
@@ -355,6 +357,8 @@ func TestRecallLines(t *testing.T) {
 	})
 
 	t.Run("no_store_reads_empty", func(t *testing.T) {
+		// pins AJENT_HOME: the ajent-store read resolves the env home
+		testutil.IsolateHome(t)
 		m, home := newTestFleet(t, nil)
 		f := fleettest.New(t, home, fleettest.Options{SessionID: "01NOSTORE00000000"})
 		f.WriteRegistry(t, os.Getpid(), time.Now())

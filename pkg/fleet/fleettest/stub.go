@@ -171,6 +171,10 @@ func (f *Stub) RemoveRegistry() {
 	_ = os.Remove(filepath.Join(f.home, paths.ControlDirName, f.sessionID, f.token+".json"))
 }
 
+// Home reports the ajent home the stub bound under, so sibling stubs share
+// one home and discovery scans read the same directory.
+func (f *Stub) Home() string { return f.home }
+
 // SetSnapshot configures what state.get answers, head included.
 func (f *Stub) SetSnapshot(snap ctl.State) {
 	f.mu.Lock()

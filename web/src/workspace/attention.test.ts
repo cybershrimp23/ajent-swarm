@@ -561,6 +561,25 @@ describe('session badge states', () => {
     const parent = deriveItem(row({ sessionId: '01P', deliveringTo: '01C', deliveringId: 'chn_1' }))
     expect(chainNoticeOf(parent, namer)).toBe('handing off to child')
 
+    // a failed turn holds the handoff, the line names the wait it owes
+    const held = deriveItem(
+      row({
+        sessionId: '01P',
+        kind: 'needs-review',
+        reason: 'turn failed',
+        deliveringTo: '01C',
+        deliveringId: 'chn_1',
+        chainHold: true,
+      }),
+    )
+    expect(held.chainHold).toBe(true)
+    expect(chainNoticeOf(held, namer)).toBe(
+      'turn failed, handing off to child after your next turn',
+    )
+    // the failed turn still reads as review, the wait explains itself below
+    expect(sessionBadgeOf(false, held)).toBe('review')
+    expect(headerBadgeOf(false, held)).toBe('review')
+
     // the failure leads its own line: the live role never masks the loss
     const failed = deriveItem(
       row({

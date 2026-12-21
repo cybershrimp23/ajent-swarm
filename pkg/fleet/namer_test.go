@@ -109,6 +109,8 @@ func TestNamer(t *testing.T) {
 		bin, runs := fakeNamerBin(t)
 		home := testutil.IsolateHome(t)
 		m := New(Options{
+			Discover:       discoverAt(home),
+			SavedSessions:  savedAt(home),
 			Log:            testLogger(),
 			PollInterval:   testPoll,
 			BackoffBase:    testBackoff,
@@ -382,6 +384,8 @@ func TestNamer(t *testing.T) {
 		t.Cleanup(func() { namerWait = prev })
 
 		m := New(Options{
+			Discover:       discoverAt(home),
+			SavedSessions:  savedAt(home),
 			Log:            testLogger(),
 			PollInterval:   testPoll,
 			BackoffBase:    testBackoff,
@@ -416,6 +420,14 @@ func fakeNamerBin(t *testing.T) (string, func() int) {
 	script := "#!/bin/sh\necho 'Fix login flow'\necho run >> " + marker + "\n"
 	require.NoError(t, os.WriteFile(path, []byte(script), 0o700))
 	return path, func() int { return markerCount(marker) }
+}
+
+// fakeNamerBinOnly is fakeNamerBin without the run counter, for tests that
+// never reach a labeler run.
+func fakeNamerBinOnly(t *testing.T) string {
+	t.Helper()
+	bin, _ := fakeNamerBin(t)
+	return bin
 }
 
 // gatedNamerBin answers like fakeNamerBin but holds each run until released,
@@ -523,13 +535,15 @@ func newTestFleetWithTitlesAndBin(t *testing.T, store TitleStore, bin string, ow
 	t.Helper()
 	home := testutil.IsolateHome(t)
 	m := New(Options{
-		Log:          testLogger(),
-		PollInterval: testPoll,
-		BackoffBase:  testBackoff,
-		BackoffMax:   testBackoffHi,
-		AjentBin:     bin,
-		Owned:        owned,
-		TitleStore:   store,
+		Discover:      discoverAt(home),
+		SavedSessions: savedAt(home),
+		Log:           testLogger(),
+		PollInterval:  testPoll,
+		BackoffBase:   testBackoff,
+		BackoffMax:    testBackoffHi,
+		AjentBin:      bin,
+		Owned:         owned,
+		TitleStore:    store,
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	m.Start(ctx)

@@ -327,13 +327,15 @@ func newTestFleetWithSettings(t *testing.T, store SettingsStore, bin string) (*M
 	t.Helper()
 	home := testutil.IsolateHome(t)
 	m := New(Options{
-		Log:          testLogger(),
-		PollInterval: testPoll,
-		BackoffBase:  testBackoff,
-		BackoffMax:   testBackoffHi,
-		AjentBin:     bin,
-		TitleStore:   newTitleMemStore(),
-		SettingStore: store,
+		Discover:      discoverAt(home),
+		SavedSessions: savedAt(home),
+		Log:           testLogger(),
+		PollInterval:  testPoll,
+		BackoffBase:   testBackoff,
+		BackoffMax:    testBackoffHi,
+		AjentBin:      bin,
+		TitleStore:    newTitleMemStore(),
+		SettingStore:  store,
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	m.Start(ctx)

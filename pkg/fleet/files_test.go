@@ -14,9 +14,10 @@ import (
 )
 
 func TestFiles(t *testing.T) {
-	// not parallel: newTestFleet pins the ajent home env var
+	t.Parallel()
 
 	t.Run("manager_files", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		require.NoError(t, os.MkdirAll(filepath.Join(root, "src", "inner"), 0o700))
 		require.NoError(t, os.WriteFile(filepath.Join(root, "main.go"), []byte("x"), 0o600))

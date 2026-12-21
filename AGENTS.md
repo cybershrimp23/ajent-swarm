@@ -75,7 +75,9 @@ wiring layer, and the frontend starts at `web/src/main.tsx` → `App.tsx` → pr
   picker, model/tool unions, and composer `@`-file completion against a live session or a
   workspace path (the not-yet-launched case). Handoffs and groups are
   manager-level registries like chains: persisted in SQLite, folded into listing and digest
-  at read time. Startup recovery (`recovery.go`) records the sessions a restart lost before
+  at read time. A chain releases only from a clean review point: a failed turn holds the
+  link until a human-entered turn ends cleanly, then that turn's answer hands off (`chainHold`
+  names the wait in the digest). Startup recovery (`recovery.go`) records the sessions a restart lost before
   adopt's exit marks persist, holds the chains touching them without a pump, and resumes or
   recreates them on demand, releasing a held chain only once the session is back. A resumed
   parent keeps its recorded final turn, a recreated one re-runs the prompt under a fresh

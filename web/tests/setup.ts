@@ -1,6 +1,19 @@
 import '@testing-library/jest-dom/vitest'
 import { configure } from '@testing-library/dom'
 
+// Provider-level updates (auth bootstrap, stream resyncs) land after a test's
+// awaited renders by design, and React prints the full act() explanation per
+// occurrence, drowning every run in repeats. Drop that one warning; every
+// other console error still surfaces.
+const consoleError = console.error
+console.error = (...args: unknown[]) => {
+  const first = args[0]
+  if (typeof first === 'string' && first.includes('not wrapped in act')) {
+    return
+  }
+  consoleError(...args)
+}
+
 // CI workers stall for whole seconds under fork and GC pressure; the 1s
 // default once failed a visibility-triggered roster swap mid-test. Every
 // findBy* and waitFor shares this budget, so raise it here rather than

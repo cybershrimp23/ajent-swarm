@@ -227,6 +227,7 @@ export interface SessionStatus {
   deliveringTo?: string // a live chain this session feeds: the child id
   deliveringId?: string // that link's chain id
   chainFailure?: string // fresh failure cause, both endpoints carry it
+  chainHold?: boolean // the outbound chain waits out this session's failed turn
   // group facts folded in at read time; a row without a group omits all three
   groupId?: string
   groupName?: string
@@ -284,6 +285,7 @@ export interface AttentionRow {
   deliveringTo?: string // a live chain this session feeds: the child id
   deliveringId?: string // that link's chain id
   chainFailure?: string // fresh failure cause, both endpoints carry it
+  chainHold?: boolean // the outbound chain waits out this session's failed turn
   // group facts folded in beside the derivation; a row without a group omits
   // all three
   groupId?: string

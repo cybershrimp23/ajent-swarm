@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -120,19 +122,21 @@ type launchEnv struct {
 	cs   *fakeChildStore
 }
 
-// stubChildScript stands in for the ajent binary, its behavior follows
-// STUB_CHILD_MODE, which tests set before launching.
+// stubChildScript stands in for the ajent binary. Its behavior follows the
+// per-launch config it sources from beside itself, written by stubChildEnv,
+// so launches never depend on process environment.
 const stubChildScript = `#!/bin/sh
+. '%s'
 record() {
   mkdir -p "$(dirname "$STUB_RECORD_FILE")"
-  printf '{"sessionID":"%s","socket":"%s","pid":%d,"token":"stubtok"}' \
+  printf '{"sessionID":"%%s","socket":"%%s","pid":%%d,"token":"stubtok"}' \
     "$STUB_SESSION" "$STUB_SOCKET" "$$" > "$STUB_RECORD_FILE"
 }
 if [ "$STUB_CHILD_MODE" = "serve" ]; then
   record
 fi
 if [ "$STUB_CHILD_MODE" = "late" ]; then
-  sleep 1
+  sleep 0.1
   record
 fi
 if [ "$STUB_CHILD_MODE" = "exit" ]; then
@@ -149,31 +153,82 @@ fi
 exec sleep 300
 `
 
-// writeStubBin writes the stub binary and points it at a work directory.
+// writeStubBin writes the stub binary and points it at a work directory. The
+// config path bakes in: each home sources its own, so parallel tests with
+// different homes never share launch state.
 func writeStubBin(t *testing.T, home string) string {
 	t.Helper()
 	path := filepath.Join(home, "children-bin", "stub-ajent.sh")
+	cfg := filepath.Join(home, "children-bin", "stub-env.sh")
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
-	require.NoError(t, os.WriteFile(path, []byte(stubChildScript), 0o755))
+	writeFileAtomic(t, path, []byte(fmt.Sprintf(stubChildScript, cfg)), 0o755)
+	// an exec racing this close can read the inode's write count as still held
+	// (kernel fput runs via task_work, golang/go#22487): settle before launches
+	time.Sleep(50 * time.Millisecond)
 	return path
+}
+
+// writeFileAtomic writes via a temp name and renames, so an exec racing the
+// write never sees a torn file nor the overlayfs copy-up ETXTBSY
+// (golang/go#22487).
+func writeFileAtomic(t *testing.T, path string, data []byte, perm os.FileMode) {
+	t.Helper()
+	tmp := path + ".new"
+	require.NoError(t, os.WriteFile(tmp, data, perm))
+	require.NoError(t, os.Rename(tmp, path))
+}
+
+// writeStubEnv records the stub child's launch config beside its binary, the
+// file the script sources at exec.
+func writeStubEnv(t *testing.T, home string, kv map[string]string) {
+	t.Helper()
+	var buf strings.Builder
+	for _, k := range slices.Sorted(maps.Keys(kv)) {
+		buf.WriteString(k + "='" + kv[k] + "'\n")
+	}
+	path := filepath.Join(home, "children-bin", "stub-env.sh")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	writeFileAtomic(t, path, []byte(buf.String()), 0o600)
+}
+
+// stubChildEnv writes the launch config for one stub child: mode plus, when
+// sid is set, the registry record to publish. An empty socket names the never-
+// serving one, and termproof arms beside the home.
+func stubChildEnv(t *testing.T, home, mode, sid, socket string) {
+	t.Helper()
+	kv := map[string]string{"STUB_CHILD_MODE": mode}
+	if mode == "termproof" {
+		kv["STUB_ARMED_FILE"] = filepath.Join(home, "armed")
+	}
+	if sid != "" {
+		kv["STUB_SESSION"] = sid
+		kv["STUB_RECORD_FILE"] = stubRecordPath(home, sid)
+		if socket == "" {
+			socket = filepath.Join(home, "control", sid, "missing.sock")
+		}
+		kv["STUB_SOCKET"] = socket
+	}
+	writeStubEnv(t, home, kv)
 }
 
 // newLaunchEnv isolates AJENT_HOME and starts a fast launch-capable manager.
 // killOnExit mirrors the shutdown flag: true makes Stop take children down.
 func newLaunchEnv(t *testing.T, killOnExit bool) *launchEnv {
 	t.Helper()
-	home := testutil.IsolateHome(t)
+	home := testutil.IsolateDir(t)
 
 	env := &launchEnv{bin: writeStubBin(t, home), home: home, cs: newFakeChildStore()}
 	env.m = New(Options{
-		Log:          testLogger(),
-		PollInterval: testPoll,
-		BackoffBase:  testBackoff,
-		BackoffMax:   testBackoffHi,
-		AjentBin:     env.bin,
-		ChildrenDir:  filepath.Join(home, "children"),
-		ChildStore:   env.cs,
-		KillOnExit:   killOnExit,
+		Log:           testLogger(),
+		Discover:      discoverAt(home),
+		SavedSessions: savedAt(home),
+		PollInterval:  testPoll,
+		BackoffBase:   testBackoff,
+		BackoffMax:    testBackoffHi,
+		AjentBin:      env.bin,
+		ChildrenDir:   filepath.Join(home, "children"),
+		ChildStore:    env.cs,
+		KillOnExit:    killOnExit,
 		// generous: CI runners can stall the stub's fork/exec chain
 		LaunchWait: 5 * time.Second,
 		AwaitPoll:  5 * time.Millisecond, // registry polls stay out of launch timings
@@ -187,13 +242,10 @@ func newLaunchEnv(t *testing.T, killOnExit bool) *launchEnv {
 }
 
 // setStubRecord points the stub's registry write at the record to publish
-// when the child starts: a record naming a socket that never serves. Tests
-// pick the mode through STUB_CHILD_MODE.
+// when the child starts: a record naming a socket that never serves.
 func setStubRecord(t *testing.T, home, sessionID string) {
 	t.Helper()
-	t.Setenv("STUB_SESSION", sessionID)
-	t.Setenv("STUB_SOCKET", filepath.Join(home, "control", sessionID, "missing.sock"))
-	t.Setenv("STUB_RECORD_FILE", stubRecordPath(home, sessionID))
+	stubChildEnv(t, home, "serve", sessionID, "")
 }
 
 func launchWorkspace(t *testing.T, home string) string {
@@ -218,10 +270,7 @@ func launchServingChild(t *testing.T, env *launchEnv, sid, name string) (*fleett
 	const token = "stubtok"
 	sock := filepath.Join(env.home, "control", sid, token+".sock")
 
-	t.Setenv("STUB_CHILD_MODE", "serve")
-	t.Setenv("STUB_SESSION", sid)
-	t.Setenv("STUB_SOCKET", sock)
-	t.Setenv("STUB_RECORD_FILE", stubRecordPath(env.home, sid))
+	stubChildEnv(t, env.home, "serve", sid, sock)
 
 	res, err := env.m.Launch(t.Context(), LaunchRequest{Workspace: ws})
 	require.NoError(t, err)
@@ -281,10 +330,14 @@ func rowFor(rows []Status, sessionID string) (Status, bool) {
 	}
 	return Status{}, false
 }
+
 func TestLauncher(t *testing.T) {
+	// the parent stays serial: launch_integration pins AJENT_HOME for the
+	// real child, and a parallel parent forbids t.Setenv in its children
 	t.Run("child_exits_before_serving", func(t *testing.T) {
+		t.Parallel()
 		env := newLaunchEnv(t, false)
-		t.Setenv("STUB_CHILD_MODE", "exit")
+		stubChildEnv(t, env.home, "exit", "", "")
 		ws := launchWorkspace(t, env.home)
 
 		res, err := env.m.Launch(t.Context(), LaunchRequest{Workspace: ws})
@@ -301,6 +354,7 @@ func TestLauncher(t *testing.T) {
 	})
 
 	t.Run("resume_refuses_unrecorded_target", func(t *testing.T) {
+		t.Parallel()
 		env := newLaunchEnv(t, false)
 		ws := launchWorkspace(t, env.home)
 
@@ -316,18 +370,17 @@ func TestLauncher(t *testing.T) {
 	})
 
 	t.Run("resume_recorded_target_serves", func(t *testing.T) {
+		t.Parallel()
 		env := newLaunchEnv(t, true)
 		ws := launchWorkspace(t, env.home)
 
-		store, serr := session.NewStore()
-		require.NoError(t, serr)
+		store := session.StoreAt(filepath.Join(env.home, "sessions"))
 		w, werr := store.Create(ws, session.SessionData{Version: session.Version(), Workspace: ws})
 		require.NoError(t, werr)
 		target := w.Head() // the root entry id is what --resume takes back
 		require.NoError(t, w.Close())
 
 		const sid = "01STUBSERVE0000002"
-		t.Setenv("STUB_CHILD_MODE", "serve")
 		setStubRecord(t, env.home, sid)
 
 		res, err := env.m.Launch(t.Context(), LaunchRequest{
@@ -338,9 +391,9 @@ func TestLauncher(t *testing.T) {
 	})
 
 	t.Run("adopts_record_and_stops", func(t *testing.T) {
+		t.Parallel()
 		env := newLaunchEnv(t, false)
 		const sid = "01STUBSERVE0000001"
-		t.Setenv("STUB_CHILD_MODE", "serve")
 		setStubRecord(t, env.home, sid)
 		ws := launchWorkspace(t, env.home)
 
@@ -376,9 +429,9 @@ func TestLauncher(t *testing.T) {
 	})
 
 	t.Run("children_outlive_and_readopt", func(t *testing.T) {
+		t.Parallel()
 		env := newLaunchEnv(t, false) // the default: children outlive the manager
 		const sid = "01STUBORPHAN00001"
-		t.Setenv("STUB_CHILD_MODE", "serve")
 		setStubRecord(t, env.home, sid)
 		ws := launchWorkspace(t, env.home)
 
@@ -391,14 +444,16 @@ func TestLauncher(t *testing.T) {
 		// a restarted service re-adopts the orphan through the persisted rows
 		env2 := &launchEnv{bin: env.bin, home: env.home, cs: env.cs}
 		env2.m = New(Options{
-			Log:          testLogger(),
-			PollInterval: testPoll,
-			BackoffBase:  testBackoff,
-			BackoffMax:   testBackoffHi,
-			AjentBin:     env2.bin,
-			ChildrenDir:  filepath.Join(env2.home, "children"),
-			ChildStore:   env2.cs,
-			KillOnExit:   true,
+			Log:           testLogger(),
+			Discover:      discoverAt(env2.home),
+			SavedSessions: savedAt(env2.home),
+			PollInterval:  testPoll,
+			BackoffBase:   testBackoff,
+			BackoffMax:    testBackoffHi,
+			AjentBin:      env2.bin,
+			ChildrenDir:   filepath.Join(env2.home, "children"),
+			ChildStore:    env2.cs,
+			KillOnExit:    true,
 		})
 		env2.m.Start(t.Context())
 		t.Cleanup(env2.m.Stop)
@@ -417,9 +472,9 @@ func TestLauncher(t *testing.T) {
 	})
 
 	t.Run("readopt_prefers_live_row_for_stop", func(t *testing.T) {
+		t.Parallel()
 		env := newLaunchEnv(t, false)
 		const sid = "01STUBRELIVE00001"
-		t.Setenv("STUB_CHILD_MODE", "serve")
 		setStubRecord(t, env.home, sid)
 		ws := launchWorkspace(t, env.home)
 
@@ -447,14 +502,16 @@ func TestLauncher(t *testing.T) {
 		// map the session to the live run, never the exited twin
 		env2 := &launchEnv{bin: env.bin, home: env.home, cs: env.cs}
 		env2.m = New(Options{
-			Log:          testLogger(),
-			PollInterval: testPoll,
-			BackoffBase:  testBackoff,
-			BackoffMax:   testBackoffHi,
-			AjentBin:     env2.bin,
-			ChildrenDir:  filepath.Join(env2.home, "children"),
-			ChildStore:   env2.cs,
-			KillOnExit:   true,
+			Log:           testLogger(),
+			Discover:      discoverAt(env2.home),
+			SavedSessions: savedAt(env2.home),
+			PollInterval:  testPoll,
+			BackoffBase:   testBackoff,
+			BackoffMax:    testBackoffHi,
+			AjentBin:      env2.bin,
+			ChildrenDir:   filepath.Join(env2.home, "children"),
+			ChildStore:    env2.cs,
+			KillOnExit:    true,
 		})
 		env2.m.Start(t.Context())
 		t.Cleanup(env2.m.Stop)
@@ -473,7 +530,8 @@ func TestLauncher(t *testing.T) {
 	})
 
 	t.Run("external_resume_behind_stale_row_stops", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		ws := launchWorkspace(t, home)
 		cs := newFakeChildStore()
 		const sid = "01STUTEXTRESUME001"
@@ -486,7 +544,7 @@ func TestLauncher(t *testing.T) {
 		require.NoError(t, err)
 
 		m := New(Options{
-			Log: testLogger(), PollInterval: testPoll,
+			Log: testLogger(), Discover: discoverAt(home), PollInterval: testPoll,
 			BackoffBase: testBackoff, BackoffMax: testBackoffHi,
 			AjentBin:    writeStubBin(t, home),
 			ChildrenDir: filepath.Join(home, "children"), ChildStore: cs,
@@ -540,7 +598,9 @@ func TestLauncher(t *testing.T) {
 	})
 
 	t.Run("empty_ended_sessions_removed", func(t *testing.T) {
+		t.Parallel()
 		t.Run("stopped_fresh_session_dropped", func(t *testing.T) {
+			t.Parallel()
 			env := newLaunchEnv(t, true) // the shutdown flag takes any stray down
 			const sid = "01STUBEMPTY0000001"
 			stub, res := launchServingChild(t, env, sid, "")
@@ -569,6 +629,7 @@ func TestLauncher(t *testing.T) {
 		})
 
 		t.Run("message_entry_keeps_row", func(t *testing.T) {
+			t.Parallel()
 			env := newLaunchEnv(t, true)
 			const sid = "01STUBMSGENV000001"
 			stub, res := launchServingChild(t, env, sid, "")
@@ -596,6 +657,7 @@ func TestLauncher(t *testing.T) {
 		})
 
 		t.Run("named_session_keeps_row", func(t *testing.T) {
+			t.Parallel()
 			env := newLaunchEnv(t, true)
 			const sid = "01STUBNAMED0000001"
 			stub, res := launchServingChild(t, env, sid, "daily")
@@ -617,6 +679,7 @@ func TestLauncher(t *testing.T) {
 		})
 
 		t.Run("resumed_session_keeps_row", func(t *testing.T) {
+			t.Parallel()
 			env := newLaunchEnv(t, true)
 			const sid = "01STUBRESUMED00001"
 			stub, res := launchServingChild(t, env, sid, "")
@@ -652,6 +715,7 @@ func TestLauncher(t *testing.T) {
 		})
 
 		t.Run("relaunch_keeps_older_row", func(t *testing.T) {
+			t.Parallel()
 			env := newLaunchEnv(t, true)
 			const sid = "01STUBRELAUNCH00001"
 			ws := launchWorkspace(t, env.home)
@@ -692,6 +756,7 @@ func TestLauncher(t *testing.T) {
 		})
 
 		t.Run("adopted_death_drops_empty_row", func(t *testing.T) {
+			t.Parallel()
 			env := newLaunchEnv(t, false) // children outlive the manager
 			const sid = "01STUBADOPT000001"
 			_, res := launchServingChild(t, env, sid, "")
@@ -701,13 +766,15 @@ func TestLauncher(t *testing.T) {
 			// a restarted service re-adopts the orphan and serves its socket
 			env2 := &launchEnv{bin: env.bin, home: env.home, cs: env.cs}
 			env2.m = New(Options{
-				Log:          testLogger(),
-				PollInterval: testPoll,
-				BackoffBase:  testBackoff,
-				BackoffMax:   testBackoffHi,
-				AjentBin:     env2.bin,
-				ChildrenDir:  filepath.Join(env2.home, "children"),
-				ChildStore:   env2.cs,
+				Log:           testLogger(),
+				Discover:      discoverAt(env2.home),
+				SavedSessions: savedAt(env2.home),
+				PollInterval:  testPoll,
+				BackoffBase:   testBackoff,
+				BackoffMax:    testBackoffHi,
+				AjentBin:      env2.bin,
+				ChildrenDir:   filepath.Join(env2.home, "children"),
+				ChildStore:    env2.cs,
 			})
 			env2.m.Start(t.Context())
 			t.Cleanup(env2.m.Stop)
@@ -734,6 +801,7 @@ func TestLauncher(t *testing.T) {
 	})
 
 	t.Run("sessions_spawned_by_external", func(t *testing.T) {
+		t.Parallel()
 		env := newLaunchEnv(t, false)
 		stub := fleettest.New(t, env.home, fleettest.Options{SessionID: "01STUBEXT00000001"})
 		stub.WriteRegistry(t, os.Getpid(), time.Now())
@@ -745,11 +813,10 @@ func TestLauncher(t *testing.T) {
 	})
 
 	t.Run("stop_escalates_to_kill", func(t *testing.T) {
+		t.Parallel()
 		env := newLaunchEnv(t, false)
 		const sid = "01STUBTERM00000001"
-		t.Setenv("STUB_CHILD_MODE", "termproof") // TERM cannot stop this one
-		t.Setenv("STUB_ARMED_FILE", filepath.Join(env.home, "armed"))
-		setStubRecord(t, env.home, sid)
+		stubChildEnv(t, env.home, "termproof", sid, "")
 		ws := launchWorkspace(t, env.home)
 
 		// the launch answers only because the trap armed before the record: the
@@ -769,13 +836,15 @@ func TestLauncher(t *testing.T) {
 	})
 
 	t.Run("stop_unknown_session", func(t *testing.T) {
+		t.Parallel()
 		env := newLaunchEnv(t, false)
 		err := env.m.StopSession(t.Context(), "01NOPE")
 		require.ErrorIs(t, err, ErrUnknownSession)
 	})
 
 	t.Run("launch_not_configured", func(t *testing.T) {
-		testutil.IsolateHome(t)
+		t.Parallel()
+		testutil.IsolateDir(t)
 		m := New(Options{Log: testLogger(), Discover: func() ([]ctl.Instance, error) { return nil, nil }})
 		m.Start(t.Context())
 		t.Cleanup(m.Stop)
@@ -784,7 +853,8 @@ func TestLauncher(t *testing.T) {
 		require.ErrorContains(t, err, "launching is not configured")
 	})
 	t.Run("adopt_dead_readopt_live", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 
 		ws := launchWorkspace(t, home)
 		cs := newFakeChildStore()
@@ -819,18 +889,21 @@ func TestLauncher(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "adopttok.json"), rec, 0o600))
 
 		m := New(Options{
-			Log:          testLogger(),
-			PollInterval: testPoll,
-			BackoffBase:  testBackoff,
-			BackoffMax:   testBackoffHi,
-			AjentBin:     writeStubBin(t, home),
-			ChildrenDir:  filepath.Join(home, "children"),
-			ChildStore:   cs,
+			Log:           testLogger(),
+			Discover:      discoverAt(home),
+			SavedSessions: savedAt(home),
+			PollInterval:  testPoll,
+			BackoffBase:   testBackoff,
+			BackoffMax:    testBackoffHi,
+			AjentBin:      writeStubBin(t, home),
+			ChildrenDir:   filepath.Join(home, "children"),
+			ChildStore:    cs,
 		})
 		m.Start(t.Context())
 		t.Cleanup(m.Stop)
 
 		t.Run("dead_child_marked_exited", func(t *testing.T) {
+			t.Parallel()
 			require.Eventually(t, func() bool {
 				_, ok := rowFor(m.Sessions(), "01ADOPTDEAD0000001")
 				return ok
@@ -847,6 +920,7 @@ func TestLauncher(t *testing.T) {
 		})
 
 		t.Run("live_orphan_readopted_as_owned", func(t *testing.T) {
+			t.Parallel()
 			require.Eventually(t, func() bool {
 				live, ok := rowFor(m.Sessions(), liveID)
 				return ok && live.SpawnedBy == SpawnedBySwarm && live.Argv == "--serve --session daily"
@@ -855,6 +929,8 @@ func TestLauncher(t *testing.T) {
 	})
 
 	t.Run("launch_integration", func(t *testing.T) {
+		// not parallel: the real child resolves AJENT_HOME itself, so the env
+		// must stay pinned to this test's home
 		bin := os.Getenv(integrationBin)
 		if bin == "" {
 			t.Skipf("set %s to a built ajent binary to run the launch integration test", integrationBin)
@@ -1047,12 +1123,11 @@ func (f failingDeleteStore) DeleteChild(context.Context, int64) error {
 }
 
 func TestLaunchBinding(t *testing.T) {
+	t.Parallel()
 	t.Run("launch_options_ride_the_row", func(t *testing.T) {
+		t.Parallel()
 		env := newLaunchEnv(t, false)
-		t.Setenv("STUB_CHILD_MODE", "serve")
-		t.Setenv("STUB_SESSION", "01WITHOPTIONS0000001")
-		t.Setenv("STUB_SOCKET", filepath.Join(env.home, "control", "01WITHOPTIONS0000001", "missing.sock"))
-		t.Setenv("STUB_RECORD_FILE", stubRecordPath(env.home, "01WITHOPTIONS0000001"))
+		stubChildEnv(t, env.home, "serve", "01WITHOPTIONS0000001", "")
 		ws := launchWorkspace(t, env.home)
 
 		_, err := env.m.Launch(t.Context(), LaunchRequest{
@@ -1074,11 +1149,9 @@ func TestLaunchBinding(t *testing.T) {
 	})
 
 	t.Run("command_prefix_binds_through_the_group", func(t *testing.T) {
+		t.Parallel()
 		env := newLaunchEnv(t, false)
-		t.Setenv("STUB_CHILD_MODE", "serve")
-		t.Setenv("STUB_SESSION", "01PREFIXED0000000001")
-		t.Setenv("STUB_SOCKET", filepath.Join(env.home, "control", "01PREFIXED0000000001", "missing.sock"))
-		t.Setenv("STUB_RECORD_FILE", stubRecordPath(env.home, "01PREFIXED0000000001"))
+		stubChildEnv(t, env.home, "serve", "01PREFIXED0000000001", "")
 		ws := launchWorkspace(t, env.home)
 
 		// the prefix's shell runs the script as a grandchild, its record still
@@ -1105,14 +1178,12 @@ func TestLaunchBinding(t *testing.T) {
 	})
 
 	t.Run("late_launch_binds_once_serving", func(t *testing.T) {
+		t.Parallel()
 		env := newLaunchEnv(t, false)
-		t.Setenv("STUB_CHILD_MODE", "late")
-		t.Setenv("STUB_SESSION", "01LATELAUNCH00000001")
-		t.Setenv("STUB_SOCKET", filepath.Join(env.home, "control", "01LATELAUNCH00000001", "missing.sock"))
-		t.Setenv("STUB_RECORD_FILE", stubRecordPath(env.home, "01LATELAUNCH00000001"))
+		stubChildEnv(t, env.home, "late", "01LATELAUNCH00000001", "")
 		ws := launchWorkspace(t, env.home)
 		env.m.mu.Lock()
-		env.m.launchWait = 200 * time.Millisecond
+		env.m.launchWait = 40 * time.Millisecond
 		env.m.mu.Unlock()
 
 		res, err := env.m.Launch(t.Context(), LaunchRequest{Workspace: ws})
@@ -1136,6 +1207,7 @@ func TestLaunchBinding(t *testing.T) {
 // session that ended on its own stops quietly even though no /exit can land,
 // since its control connection is already down by then.
 func TestStopAlreadyExited(t *testing.T) {
+	t.Parallel()
 	m, home := newTestFleet(t, nil)
 	f := fleettest.New(t, home, fleettest.Options{SessionID: "01STOPEXITED000001"})
 	f.WriteRegistry(t, os.Getpid(), time.Now())
@@ -1177,6 +1249,7 @@ func seedChild(m *Manager, rec ChildRecord) *childProc {
 }
 
 func TestStopSession(t *testing.T) {
+	t.Parallel()
 	// no store or discovery: the rows below are seeded by hand, the way a
 	// restart finds them
 	newManager := func(t *testing.T) *Manager {
@@ -1192,6 +1265,7 @@ func TestStopSession(t *testing.T) {
 	}
 
 	t.Run("exited_row_never_signals", func(t *testing.T) {
+		t.Parallel()
 		m := newManager(t)
 		pid := strangerProcess(t)
 		seedChild(m, ChildRecord{
@@ -1205,6 +1279,7 @@ func TestStopSession(t *testing.T) {
 	})
 
 	t.Run("reused_pid_never_signals", func(t *testing.T) {
+		t.Parallel()
 		m := newManager(t)
 		pid := strangerProcess(t)
 		cp := seedChild(m, ChildRecord{
@@ -1222,9 +1297,10 @@ func TestStopSession(t *testing.T) {
 	})
 
 	t.Run("exited_row_leaves_actor_alone", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		m := New(Options{
-			Log: testLogger(), PollInterval: testPoll,
+			Log: testLogger(), Discover: discoverAt(home), PollInterval: testPoll,
 			BackoffBase: testBackoff, BackoffMax: testBackoffHi,
 			ExitGrace: 40 * time.Millisecond, TermGrace: 40 * time.Millisecond,
 		})
@@ -1263,6 +1339,7 @@ func TestSignalChild(t *testing.T) {
 	t.Parallel()
 
 	t.Run("signals_spawned_child", func(t *testing.T) {
+		t.Parallel()
 		m := New(Options{Log: testLogger()})
 		pid := strangerProcess(t)
 		cp := seedChild(m, ChildRecord{
@@ -1274,6 +1351,7 @@ func TestSignalChild(t *testing.T) {
 	})
 
 	t.Run("refuses_reused_pid", func(t *testing.T) {
+		t.Parallel()
 		m := New(Options{Log: testLogger()})
 		pid := strangerProcess(t)
 		cp := seedChild(m, ChildRecord{
@@ -1286,6 +1364,7 @@ func TestSignalChild(t *testing.T) {
 	})
 
 	t.Run("refuses_exited_row", func(t *testing.T) {
+		t.Parallel()
 		m := New(Options{Log: testLogger()})
 		pid := strangerProcess(t)
 		// the pid still answers for a process matching the stamp, but the
@@ -1301,15 +1380,14 @@ func TestSignalChild(t *testing.T) {
 }
 
 func TestKillChildren(t *testing.T) {
+	t.Parallel()
 	skipWithoutProcStart(t)
 	env := newLaunchEnv(t, true) // the shutdown flag takes children down
 
 	// a real termproof child beside a stale row whose pid a stranger inherited:
 	// the KILL escalation must re-check identities too
 	const sid = "01KILLCHILD0000001"
-	t.Setenv("STUB_CHILD_MODE", "termproof")
-	t.Setenv("STUB_ARMED_FILE", filepath.Join(env.home, "armed"))
-	setStubRecord(t, env.home, sid)
+	stubChildEnv(t, env.home, "termproof", sid, "")
 	res, err := env.m.Launch(t.Context(), LaunchRequest{Workspace: launchWorkspace(t, env.home)})
 	require.NoError(t, err)
 
@@ -1325,18 +1403,21 @@ func TestKillChildren(t *testing.T) {
 }
 
 func TestAdopt(t *testing.T) {
+	t.Parallel()
 	skipWithoutProcStart(t)
 
 	newManager := func(t *testing.T, home string, cs *fakeChildStore) *Manager {
 		t.Helper()
 		m := New(Options{
-			Log:          testLogger(),
-			PollInterval: testPoll,
-			BackoffBase:  testBackoff,
-			BackoffMax:   testBackoffHi,
-			AjentBin:     writeStubBin(t, home),
-			ChildrenDir:  filepath.Join(home, "children"),
-			ChildStore:   cs,
+			Log:           testLogger(),
+			Discover:      discoverAt(home),
+			SavedSessions: savedAt(home),
+			PollInterval:  testPoll,
+			BackoffBase:   testBackoff,
+			BackoffMax:    testBackoffHi,
+			AjentBin:      writeStubBin(t, home),
+			ChildrenDir:   filepath.Join(home, "children"),
+			ChildStore:    cs,
 		})
 		m.Start(t.Context()) // adopt runs before the watch starts
 		t.Cleanup(m.Stop)
@@ -1344,7 +1425,8 @@ func TestAdopt(t *testing.T) {
 	}
 
 	t.Run("reused_pid_stays_unowned", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		cs := newFakeChildStore()
 		const sid = "01ADOPTREUSE000001"
 		// the pid was recycled since this row was written: the live process
@@ -1371,7 +1453,8 @@ func TestAdopt(t *testing.T) {
 	})
 
 	t.Run("own_child_stays_owned", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		cs := newFakeChildStore()
 		const sid = "01ADOPTOWN00000001"
 		_, err := cs.CreateChild(t.Context(), ChildRecord{
@@ -1418,6 +1501,7 @@ func TestDropChild(t *testing.T) {
 	}
 
 	t.Run("removes_one_run_everywhere", func(t *testing.T) {
+		t.Parallel()
 		cs := newFakeChildStore()
 		m := New(Options{
 			Log: testLogger(), PollInterval: time.Hour, ChildStore: cs,
@@ -1461,6 +1545,7 @@ func TestDropChild(t *testing.T) {
 	})
 
 	t.Run("failed_delete_keeps_the_row", func(t *testing.T) {
+		t.Parallel()
 		cs := newFakeChildStore()
 		m := New(Options{
 			Log: testLogger(), PollInterval: time.Hour, ChildStore: failingDeleteStore{cs},
@@ -1489,8 +1574,6 @@ func TestDropChild(t *testing.T) {
 }
 
 func TestEmptyRunProof(t *testing.T) {
-	t.Parallel()
-
 	m := New(Options{Log: testLogger()})
 	rec := ChildRecord{PID: 4242, SessionID: "01EMPTYRUN00000001"}
 	cp := &childProc{rec: rec}
@@ -1539,11 +1622,11 @@ func TestEmptyRunProof(t *testing.T) {
 }
 
 func TestLaunchWorkspaceGroup(t *testing.T) {
+	t.Parallel()
 	env := newLaunchEnv(t, true)
 	wsA := launchWorkspace(t, env.home)
 
 	// two launches from one directory group; a third elsewhere stays out
-	t.Setenv("STUB_CHILD_MODE", "serve")
 	setStubRecord(t, env.home, "01LAUNCHONE0000000A")
 	res1, err := env.m.Launch(t.Context(), LaunchRequest{Workspace: wsA})
 	require.NoError(t, err)

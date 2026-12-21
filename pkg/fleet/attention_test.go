@@ -81,6 +81,7 @@ func TestDeriveAttention(t *testing.T) {
 	}
 
 	t.Run("derives_every_kind", func(t *testing.T) {
+		t.Parallel()
 		cases := []struct {
 			name string
 			st   *Status
@@ -262,17 +263,20 @@ func TestDeriveAttention(t *testing.T) {
 }
 
 func TestManagerAcks(t *testing.T) {
-	// IsolateHome pins AJENT_HOME via t.Setenv, so no t.Parallel here
+	t.Parallel()
 
 	t.Run("acks_settle_digest_rows", func(t *testing.T) {
+		t.Parallel()
 		store := newAckMemStore()
-		home := testutil.IsolateHome(t)
+		home := testutil.IsolateDir(t)
 		m := New(Options{
-			Log:          testLogger(),
-			PollInterval: testPoll,
-			BackoffBase:  testBackoff,
-			BackoffMax:   testBackoffHi,
-			AckStore:     store,
+			Log:           testLogger(),
+			Discover:      discoverAt(home),
+			SavedSessions: savedAt(home),
+			PollInterval:  testPoll,
+			BackoffBase:   testBackoff,
+			BackoffMax:    testBackoffHi,
+			AckStore:      store,
 		})
 		m.Start(t.Context())
 		t.Cleanup(m.Stop)
@@ -315,8 +319,9 @@ func TestManagerAcks(t *testing.T) {
 	})
 
 	t.Run("acks_survive_restart", func(t *testing.T) {
+		t.Parallel()
 		store := newAckMemStore()
-		m := New(Options{Log: testLogger(), AckStore: store})
+		m := New(Options{Log: testLogger(), Discover: func() ([]ctl.Instance, error) { return nil, nil }, AckStore: store})
 		ctx, cancel := context.WithCancel(t.Context())
 		m.Start(ctx)
 		require.NoError(t, m.AckDialog(ctx, "01A", 7, 42))
@@ -325,7 +330,7 @@ func TestManagerAcks(t *testing.T) {
 		cancel()
 
 		// a fresh manager over the same store loads its acks at Start
-		m2 := New(Options{Log: testLogger(), AckStore: store})
+		m2 := New(Options{Log: testLogger(), Discover: func() ([]ctl.Instance, error) { return nil, nil }, AckStore: store})
 		m2.Start(t.Context())
 		t.Cleanup(m2.Stop)
 		st := &Status{digestFacts: digestFacts{SessionID: "01A", PID: 7, OpenInteractions: 1,
@@ -334,7 +339,8 @@ func TestManagerAcks(t *testing.T) {
 	})
 
 	t.Run("acks_require_store_and_valid_targets", func(t *testing.T) {
-		m := New(Options{Log: testLogger(), AckStore: newAckMemStore()})
+		t.Parallel()
+		m := New(Options{Log: testLogger(), Discover: func() ([]ctl.Instance, error) { return nil, nil }, AckStore: newAckMemStore()})
 		ctx := t.Context()
 
 		require.ErrorIs(t, m.AckDialog(ctx, "  ", 7, 42), ErrUnknownSession)

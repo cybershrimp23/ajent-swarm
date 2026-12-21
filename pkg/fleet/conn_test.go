@@ -28,6 +28,7 @@ func TestMailboxCall(t *testing.T) {
 	}
 
 	t.Run("shutdown_unblocks_pending_call", func(t *testing.T) {
+		t.Parallel()
 		a := newStoppedActor(t)
 
 		errCh := make(chan error, 1)
@@ -44,6 +45,7 @@ func TestMailboxCall(t *testing.T) {
 	})
 
 	t.Run("cancelled_ctx_returns_promptly", func(t *testing.T) {
+		t.Parallel()
 		a := newStoppedActor(t)
 
 		ctx, cancel := context.WithCancel(t.Context())
@@ -60,7 +62,7 @@ func TestMailboxCall(t *testing.T) {
 // lands back on it.
 func newDrivenActor(t *testing.T) (*sessionActor, *fleettest.Stub) {
 	t.Helper()
-	home := testutil.IsolateHome(t)
+	home := testutil.IsolateDir(t)
 	f := fleettest.New(t, home, fleettest.Options{SessionID: "01TRYCONNECT00000", Token: "tok-driven"})
 	first, second := stubEntries()
 	f.WriteTranscript(t, first, second)
@@ -89,9 +91,11 @@ func queuedEvent(a *sessionActor) ctl.Event {
 }
 
 func TestTryConnect(t *testing.T) {
+	t.Parallel()
 	// IsolateHome pins AJENT_HOME via t.Setenv, so no t.Parallel here
 
 	t.Run("prepared_connection_goes_live", func(t *testing.T) {
+		t.Parallel()
 		a, _ := newDrivenActor(t)
 		require.True(t, a.tryConnect())
 		assert.True(t, a.ready())
@@ -106,6 +110,7 @@ func TestTryConnect(t *testing.T) {
 	})
 
 	t.Run("failed_prepare_never_reads_live", func(t *testing.T) {
+		t.Parallel()
 		a, f := newDrivenActor(t)
 		require.True(t, a.tryConnect())
 		seq := a.view.seq
@@ -130,6 +135,7 @@ func TestTryConnect(t *testing.T) {
 	})
 
 	t.Run("backoff_commands_refuse_not_connected", func(t *testing.T) {
+		t.Parallel()
 		m, home := newTestFleet(t, nil)
 		f := fleettest.New(t, home, fleettest.Options{SessionID: "01PREPFAIL00000000"})
 		first, second := stubEntries()
@@ -180,6 +186,7 @@ func TestTryConnect(t *testing.T) {
 	})
 
 	t.Run("failed_prepare_streams_nothing", func(t *testing.T) {
+		t.Parallel()
 		m, home := newTestFleet(t, nil)
 		f := fleettest.New(t, home, fleettest.Options{SessionID: "01PREPSTREAM00000"})
 		first, second := stubEntries()

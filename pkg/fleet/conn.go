@@ -77,6 +77,7 @@ type digestFacts struct {
 	DeliveringTo string `json:"deliveringTo,omitempty"` // child session id this session feeds
 	DeliveringID string `json:"deliveringId,omitempty"` // that link's chain id
 	ChainFailure string `json:"chainFailure,omitempty"` // fresh failure cause, both endpoints carry it
+	ChainHold    bool   `json:"chainHold,omitempty"`    // the outbound chain waits out this session's failed turn
 
 	// Group facts folded in at read time, never actor state. Color is a palette
 	// index, 1..8, and 0 means no group, which keeps omitempty honest.

@@ -23,9 +23,11 @@ import (
 // newParkFleet starts a manager whose park window is tuned for tests.
 func newParkFleet(t *testing.T, window time.Duration) (*Manager, *fleettest.Stub) {
 	t.Helper()
-	home := testutil.IsolateHome(t)
+	home := testutil.IsolateDir(t)
 	m := New(Options{
 		Log:            testLogger(),
+		Discover:       discoverAt(home),
+		SavedSessions:  savedAt(home),
 		PollInterval:   testPoll,
 		BackoffBase:    testBackoff,
 		BackoffMax:     testBackoffHi,
@@ -73,9 +75,11 @@ func waitForRunning(t *testing.T, m *Manager, f *fleettest.Stub, running bool) {
 func newProviderFleet(t *testing.T, window time.Duration,
 	sessionID, token, model string) (*Manager, string, *fleettest.Stub) {
 	t.Helper()
-	home := testutil.IsolateHome(t)
+	home := testutil.IsolateDir(t)
 	m := New(Options{
 		Log:            testLogger(),
+		Discover:       discoverAt(home),
+		SavedSessions:  savedAt(home),
 		PollInterval:   testPoll,
 		BackoffBase:    testBackoff,
 		BackoffMax:     testBackoffHi,
@@ -159,6 +163,8 @@ func startParkFleetAt(t *testing.T, store ParkStore, window time.Duration, home 
 	t.Helper()
 	m := New(Options{
 		Log:            testLogger(),
+		Discover:       discoverAt(home),
+		SavedSessions:  savedAt(home),
 		PollInterval:   testPoll,
 		BackoffBase:    testBackoff,
 		BackoffMax:     testBackoffHi,
@@ -175,9 +181,11 @@ func startParkFleetAt(t *testing.T, store ParkStore, window time.Duration, home 
 // while chain holds and park flushes interact.
 func newChainParkFleet(t *testing.T) (*Manager, *fleettest.Stub, *fleettest.Stub) {
 	t.Helper()
-	home := testutil.IsolateHome(t)
+	home := testutil.IsolateDir(t)
 	m := New(Options{
 		Log:            testLogger(),
+		Discover:       discoverAt(home),
+		SavedSessions:  savedAt(home),
 		PollInterval:   testPoll,
 		BackoffBase:    testBackoff,
 		BackoffMax:     testBackoffHi,
@@ -200,8 +208,10 @@ func newChainParkFleet(t *testing.T) (*Manager, *fleettest.Stub, *fleettest.Stub
 }
 
 func TestParkPersistence(t *testing.T) {
+	t.Parallel()
 	t.Run("parked_lines_survive_restart", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		store := newMemParkStore()
 		f := chainPersistStub(t, home, "01PARKSESSION000000", "park.jsonl")
 
@@ -226,7 +236,8 @@ func TestParkPersistence(t *testing.T) {
 	})
 
 	t.Run("restart_recall_pops_the_stored_row", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		store := newMemParkStore()
 		f := chainPersistStub(t, home, "01PARKSESSION000000", "park.jsonl")
 
@@ -248,7 +259,8 @@ func TestParkPersistence(t *testing.T) {
 	})
 
 	t.Run("exit_after_restart_clears_stored_rows", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		store := newMemParkStore()
 		f := chainPersistStub(t, home, "01PARKSESSION000000", "park.jsonl")
 
@@ -267,7 +279,9 @@ func TestParkPersistence(t *testing.T) {
 }
 
 func TestPark(t *testing.T) {
+	t.Parallel()
 	t.Run("idle_session_waits_out_one_window", func(t *testing.T) {
+		t.Parallel()
 		m, f := newParkFleet(t, 50*time.Millisecond)
 		// no known activity, but the park itself still lives one window so the
 		// queued state is observable and recallable
@@ -279,6 +293,7 @@ func TestPark(t *testing.T) {
 	})
 
 	t.Run("busy_session_waits_for_quiet", func(t *testing.T) {
+		t.Parallel()
 		m, f := newParkFleet(t, 50*time.Millisecond)
 		f.Broadcast(ctl.EventTurnStart, nil)
 		waitForRunning(t, m, f, true) // the park must arm against the live turn
@@ -293,6 +308,7 @@ func TestPark(t *testing.T) {
 	})
 
 	t.Run("parked_facts_reach_the_digest", func(t *testing.T) {
+		t.Parallel()
 		m, f := newParkFleet(t, time.Hour)   // hold the flush, read the digest
 		f.Broadcast(ctl.EventTurnStart, nil) // busy: the row reads working
 		require.NoError(t, m.QueueSubmit(t.Context(), f.SessionID(), ctl.SubmitParams{Line: "queued prompt"}))
@@ -321,6 +337,7 @@ func TestPark(t *testing.T) {
 	})
 
 	t.Run("parked_rows_reach_snapshot_and_init", func(t *testing.T) {
+		t.Parallel()
 		m, f := newParkFleet(t, time.Hour) // hold the flush, read the payloads
 		require.NoError(t, m.QueueSubmit(t.Context(), f.SessionID(),
 			ctl.SubmitParams{Line: "queued prompt", PendingID: "p1"}))
@@ -350,6 +367,7 @@ func TestPark(t *testing.T) {
 	})
 
 	t.Run("recall_pops_the_newest", func(t *testing.T) {
+		t.Parallel()
 		m, f := newParkFleet(t, time.Hour)
 		f.Broadcast(ctl.EventTurnStart, nil) // hold the flush behind a live turn
 		waitForRunning(t, m, f, true)
@@ -371,6 +389,7 @@ func TestPark(t *testing.T) {
 	})
 
 	t.Run("cap_refuses_extra_lines", func(t *testing.T) {
+		t.Parallel()
 		m, f := newParkFleet(t, time.Hour)
 		f.Broadcast(ctl.EventTurnStart, nil) // hold the flush behind a live turn
 		waitForRunning(t, m, f, true)
@@ -385,6 +404,7 @@ func TestPark(t *testing.T) {
 	})
 
 	t.Run("exit_clears_parked_lines", func(t *testing.T) {
+		t.Parallel()
 		m, f := newParkFleet(t, time.Hour)
 		f.Broadcast(ctl.EventTurnStart, nil) // hold the flush behind a live turn
 		waitForRunning(t, m, f, true)
@@ -401,6 +421,7 @@ func TestPark(t *testing.T) {
 	})
 
 	t.Run("tool_wait_holds_the_flush", func(t *testing.T) {
+		t.Parallel()
 		m, f := newParkFleet(t, 50*time.Millisecond)
 		// a tool call awaiting its result is work, however long the wait takes:
 		// with no turn and no dialog to vouch for it, the tool events are all
@@ -427,6 +448,7 @@ func TestPark(t *testing.T) {
 	})
 
 	t.Run("other_provider_busy_does_not_hold", func(t *testing.T) {
+		t.Parallel()
 		m, home, f := newProviderFleet(t, 50*time.Millisecond,
 			"01PARKANTHROPIC00000", "tokenA", "anthropic/claude-test")
 		g := bindProviderStub(t, m, home, "01PARKOPENAI0000000", "tokenB", "openai/gpt-test")
@@ -441,6 +463,7 @@ func TestPark(t *testing.T) {
 	})
 
 	t.Run("same_provider_busy_still_holds", func(t *testing.T) {
+		t.Parallel()
 		m, home, f := newProviderFleet(t, 50*time.Millisecond,
 			"01PARKANTHROPIC00000", "tokenA", "anthropic/claude-test")
 		g := bindProviderStub(t, m, home, "01PARKANTHROPICB0000", "tokenC", "anthropic/claude-b")
@@ -458,6 +481,7 @@ func TestPark(t *testing.T) {
 	})
 
 	t.Run("unknown_session_refused", func(t *testing.T) {
+		t.Parallel()
 		m, _ := newParkFleet(t, time.Hour)
 		require.ErrorIs(t, m.QueueSubmit(t.Context(), "01NOBODY00000000", ctl.SubmitParams{Line: "hi"}), ErrUnknownSession)
 		_, _, err := m.QueueRecall(t.Context(), "01NOBODY00000000")
@@ -465,6 +489,7 @@ func TestPark(t *testing.T) {
 	})
 
 	t.Run("chained_child_flushes_last", func(t *testing.T) {
+		t.Parallel()
 		m, parent, child := newChainParkFleet(t)
 		parent.Broadcast(ctl.EventTurnStart, nil) // hold the chain behind a live turn
 		waitForRunning(t, m, parent, true)
@@ -502,6 +527,7 @@ func TestPark(t *testing.T) {
 	})
 
 	t.Run("cancel_releases_a_held_queue", func(t *testing.T) {
+		t.Parallel()
 		m, parent, child := newChainParkFleet(t)
 		// the stub answers the final prompt but withholds its turn end, so the
 		// chain parks in final while the child sits quiet on another provider

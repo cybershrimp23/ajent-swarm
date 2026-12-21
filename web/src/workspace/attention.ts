@@ -46,6 +46,7 @@ export interface AttentionItem {
   deliveringTo?: string // a live chain this session feeds: the child id
   deliveringId?: string // that link's chain id
   chainFailure?: string // fresh failure cause, both endpoints carry it
+  chainHold?: boolean // the outbound chain waits out this session's failed turn
   // group facts verbatim from the digest; twin instances share one group
   groupId?: string
   groupName?: string
@@ -75,6 +76,7 @@ export function deriveItem(row: AttentionRow): AttentionItem {
     deliveringTo: row.deliveringTo,
     deliveringId: row.deliveringId,
     chainFailure: row.chainFailure,
+    chainHold: row.chainHold,
     groupId: row.groupId,
     groupName: row.groupName,
     groupColor: row.groupColor,
@@ -152,15 +154,21 @@ export function failedChainOf(item: AttentionItem): FailedChain | undefined {
 
 // chainNoticeOf names one item's chain role for the rail and switcher lines:
 // a fresh failure leads, then the inbound link reads as chained behind and
-// the outbound as handing off. The caller's namer resolves the endpoint, so
-// the copy agrees across surfaces.
+// the outbound as handing off. A held outbound link names the wait instead:
+// the parent's failed turn holds the handoff until a turn of its own ends
+// cleanly. The caller's namer resolves the endpoint, so the copy agrees
+// across surfaces.
 export function chainNoticeOf(
   item: AttentionItem,
   nameFor: (sessionId: string) => string,
 ): string | undefined {
   if (item.chainFailure !== undefined) return `chain failed: ${item.chainFailure}`
   if (item.chainedOn !== undefined) return `chained behind ${nameFor(item.chainedOn)}`
-  if (item.deliveringTo !== undefined) return `handing off to ${nameFor(item.deliveringTo)}`
+  if (item.deliveringTo !== undefined) {
+    return item.chainHold
+      ? `turn failed, handing off to ${nameFor(item.deliveringTo)} after your next turn`
+      : `handing off to ${nameFor(item.deliveringTo)}`
+  }
   return undefined
 }
 

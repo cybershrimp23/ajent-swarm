@@ -211,11 +211,13 @@ func newTestFleetWithTitles(t *testing.T, store TitleStore) (*Manager, string) {
 	t.Helper()
 	home := testutil.IsolateHome(t)
 	m := New(Options{
-		Log:          testLogger(),
-		PollInterval: testPoll,
-		BackoffBase:  testBackoff,
-		BackoffMax:   testBackoffHi,
-		TitleStore:   store,
+		Discover:      discoverAt(home),
+		SavedSessions: savedAt(home),
+		Log:           testLogger(),
+		PollInterval:  testPoll,
+		BackoffBase:   testBackoff,
+		BackoffMax:    testBackoffHi,
+		TitleStore:    store,
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	m.Start(ctx)

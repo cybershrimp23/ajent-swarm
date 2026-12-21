@@ -18,6 +18,7 @@ import (
 	"github.com/go-analyze/bulk"
 	"github.com/jentfoo/ajent/pkg/client"
 	"github.com/jentfoo/ajent/pkg/ctl"
+	"github.com/jentfoo/ajent/pkg/session"
 )
 
 // Poll defaults for the registry watch. Discovery reads records only, never
@@ -61,6 +62,9 @@ type Options struct {
 
 	// Discover reads the live registry, client.DiscoverLive when unset.
 	Discover func() ([]ctl.Instance, error)
+
+	// SavedSessions lists recorded sessions, client.SavedSessions when unset.
+	SavedSessions func() ([]session.Listed, error)
 
 	// Child launching: AjentBin and ChildrenDir must both be set for Launch
 	// to work. ChildStore persistence enables orphan re-adoption across
@@ -127,6 +131,7 @@ type Manager struct {
 	chainGrace      time.Duration
 	optsOwned       func(ctl.Instance) bool
 	discover        func() ([]ctl.Instance, error)
+	savedSessions   func() ([]session.Listed, error)
 
 	bin           string
 	childrenDir   string
@@ -203,6 +208,7 @@ func New(opts Options) *Manager {
 		chainGrace:      cmpOr(opts.ChainGrace, chainAdoptGraceDefault),
 		optsOwned:       opts.Owned,
 		discover:        opts.Discover,
+		savedSessions:   opts.SavedSessions,
 		bin:             opts.AjentBin,
 		childrenDir:     opts.ChildrenDir,
 		childStore:      opts.ChildStore,
@@ -248,6 +254,9 @@ func New(opts Options) *Manager {
 	}
 	if m.discover == nil {
 		m.discover = client.DiscoverLive
+	}
+	if m.savedSessions == nil {
+		m.savedSessions = client.SavedSessions
 	}
 	return m
 }

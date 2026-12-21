@@ -16,7 +16,6 @@ import (
 	fleettest "github.com/jentfoo/ajent-swarm/pkg/fleet/fleettest"
 	"github.com/jentfoo/ajent-swarm/pkg/testutil"
 	"github.com/jentfoo/ajent/pkg/ctl"
-	"github.com/jentfoo/ajent/pkg/paths"
 )
 
 // memGroupStore is an in-memory GroupStore for manager-level tests. The
@@ -111,15 +110,17 @@ func (s *memGroupStore) rowOf(id string) Group {
 
 // newGroupFleet starts a fast manager with the given group store plus one
 // serving stub named parent.
-func newGroupFleet(t *testing.T, gs GroupStore) (*Manager, *fleettest.Stub) {
+func newGroupFleet(t *testing.T, gs GroupStore) (*Manager, *fleettest.Stub, string) {
 	t.Helper()
-	home := testutil.IsolateHome(t)
+	home := testutil.IsolateDir(t)
 	m := New(Options{
-		Log:          testLogger(),
-		PollInterval: testPoll,
-		BackoffBase:  testBackoff,
-		BackoffMax:   testBackoffHi,
-		GroupStore:   gs,
+		Log:           testLogger(),
+		Discover:      discoverAt(home),
+		SavedSessions: savedAt(home),
+		PollInterval:  testPoll,
+		BackoffBase:   testBackoff,
+		BackoffMax:    testBackoffHi,
+		GroupStore:    gs,
 	})
 	m.Start(t.Context())
 	t.Cleanup(m.Stop)
@@ -127,7 +128,7 @@ func newGroupFleet(t *testing.T, gs GroupStore) (*Manager, *fleettest.Stub) {
 	f.SetSnapshot(ctl.State{Session: ctl.Session{ID: f.SessionID()}})
 	f.WriteRegistry(t, os.Getpid(), time.Now())
 	waitForState(t, m, f.SessionID(), ChildOnline)
-	return m, f
+	return m, f, home
 }
 
 // groupOfSession finds the registry record naming one session through the
@@ -171,10 +172,12 @@ func addChainRow(m *Manager, id, parent, child string) {
 }
 
 func TestGroupWith(t *testing.T) {
+	t.Parallel()
 	t.Run("creates_a_group", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, parent := newGroupFleet(t, store)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		m, parent, home := newGroupFleet(t, store)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		g, err := m.GroupWith(t.Context(), parent.SessionID(), child.SessionID())
 		require.NoError(t, err)
@@ -190,21 +193,22 @@ func TestGroupWith(t *testing.T) {
 	})
 
 	t.Run("joins_in_both_directions", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, parent := newGroupFleet(t, store)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		m, parent, home := newGroupFleet(t, store)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 		_, err := m.GroupWith(t.Context(), parent.SessionID(), child.SessionID())
 		require.NoError(t, err)
 
 		// an ungrouped anchor joins the grouped side
-		third := chainStub(t, m, "01THIRDSESSION000000C")
+		third := chainStub(t, m, home, "01THIRDSESSION000000C")
 		g, err := m.GroupWith(t.Context(), third.SessionID(), parent.SessionID())
 		require.NoError(t, err)
 		assert.ElementsMatch(t, []string{
 			parent.SessionID(), child.SessionID(), third.SessionID()}, g.Members)
 
 		// a grouped anchor absorbs the ungrouped session
-		fourth := chainStub(t, m, "01FOURTHSESSION00000D")
+		fourth := chainStub(t, m, home, "01FOURTHSESSION00000D")
 		g, err = m.GroupWith(t.Context(), parent.SessionID(), fourth.SessionID())
 		require.NoError(t, err)
 		assert.ElementsMatch(t, []string{
@@ -215,16 +219,17 @@ func TestGroupWith(t *testing.T) {
 	})
 
 	t.Run("moves_only_the_dragged", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, parent := newGroupFleet(t, store)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		m, parent, home := newGroupFleet(t, store)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 		first, err := m.GroupWith(t.Context(), parent.SessionID(), child.SessionID())
 		require.NoError(t, err)
 		_, err = m.UpdateGroup(t.Context(), first.ID, GroupPatch{Name: ptr("the task"), Color: ptr(2)})
 		require.NoError(t, err)
 
-		x := chainStub(t, m, "01FIFTHSESSION000000E")
-		y := chainStub(t, m, "01SIXTHSESSION0000000F")
+		x := chainStub(t, m, home, "01FIFTHSESSION000000E")
+		y := chainStub(t, m, home, "01SIXTHSESSION0000000F")
 		second, err := m.GroupWith(t.Context(), x.SessionID(), y.SessionID())
 		require.NoError(t, err)
 
@@ -243,14 +248,15 @@ func TestGroupWith(t *testing.T) {
 	})
 
 	t.Run("reverse_drag_moves_the_dragged", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, parent := newGroupFleet(t, store)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		m, parent, home := newGroupFleet(t, store)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 		first, err := m.GroupWith(t.Context(), parent.SessionID(), child.SessionID())
 		require.NoError(t, err)
 
-		x := chainStub(t, m, "01FIFTHSESSION000000E")
-		y := chainStub(t, m, "01SIXTHSESSION0000000F")
+		x := chainStub(t, m, home, "01FIFTHSESSION000000E")
+		y := chainStub(t, m, home, "01SIXTHSESSION0000000F")
 		second, err := m.GroupWith(t.Context(), x.SessionID(), y.SessionID())
 		require.NoError(t, err)
 
@@ -268,13 +274,14 @@ func TestGroupWith(t *testing.T) {
 	})
 
 	t.Run("emptied_former_group_reclaims", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, parent := newGroupFleet(t, store)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		m, parent, home := newGroupFleet(t, store)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 		first, err := m.GroupWith(t.Context(), parent.SessionID(), child.SessionID())
 		require.NoError(t, err)
 
-		x := chainStub(t, m, "01FIFTHSESSION000000E")
+		x := chainStub(t, m, home, "01FIFTHSESSION000000E")
 		m.mu.Lock()
 		second := m.newGroupLocked([]string{x.SessionID()}).g.ID
 		m.mu.Unlock()
@@ -290,9 +297,10 @@ func TestGroupWith(t *testing.T) {
 	})
 
 	t.Run("same_group_answers_without_a_write", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, parent := newGroupFleet(t, store)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		m, parent, home := newGroupFleet(t, store)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 		first, err := m.GroupWith(t.Context(), parent.SessionID(), child.SessionID())
 		require.NoError(t, err)
 
@@ -303,11 +311,12 @@ func TestGroupWith(t *testing.T) {
 	})
 
 	t.Run("moves_a_selection_into_the_anchors_group", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, parent := newGroupFleet(t, store)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
-		x := chainStub(t, m, "01THIRDSESSION000000C")
-		y := chainStub(t, m, "01FOURTHSESSION00000D")
+		m, parent, home := newGroupFleet(t, store)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
+		x := chainStub(t, m, home, "01THIRDSESSION000000C")
+		y := chainStub(t, m, home, "01FOURTHSESSION00000D")
 		first, err := m.GroupWith(t.Context(), parent.SessionID(), child.SessionID())
 		require.NoError(t, err)
 		_, err = m.UpdateGroup(t.Context(), first.ID, GroupPatch{Name: ptr("the task"), Color: ptr(2)})
@@ -326,11 +335,12 @@ func TestGroupWith(t *testing.T) {
 	})
 
 	t.Run("ungrouped_anchor_joins_a_sole_group", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, parent := newGroupFleet(t, store)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
-		x := chainStub(t, m, "01THIRDSESSION000000C")
-		y := chainStub(t, m, "01FOURTHSESSION00000D")
+		m, parent, home := newGroupFleet(t, store)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
+		x := chainStub(t, m, home, "01THIRDSESSION000000C")
+		y := chainStub(t, m, home, "01FOURTHSESSION00000D")
 		first, err := m.GroupWith(t.Context(), x.SessionID(), y.SessionID())
 		require.NoError(t, err)
 		_, err = m.UpdateGroup(t.Context(), first.ID, GroupPatch{Name: ptr("the task"), Color: ptr(3)})
@@ -350,11 +360,12 @@ func TestGroupWith(t *testing.T) {
 	})
 
 	t.Run("split_sides_open_one_new_group", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, parent := newGroupFleet(t, store)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
-		x := chainStub(t, m, "01THIRDSESSION000000C")
-		y := chainStub(t, m, "01FOURTHSESSION00000D")
+		m, parent, home := newGroupFleet(t, store)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
+		x := chainStub(t, m, home, "01THIRDSESSION000000C")
+		y := chainStub(t, m, home, "01FOURTHSESSION00000D")
 		first, err := m.GroupWith(t.Context(), parent.SessionID(), child.SessionID())
 		require.NoError(t, err)
 		second, err := m.GroupWith(t.Context(), x.SessionID(), y.SessionID())
@@ -362,7 +373,7 @@ func TestGroupWith(t *testing.T) {
 
 		// an ungrouped batch member with the others split across two groups
 		// opens one new group over them all instead of guessing a side
-		z := chainStub(t, m, "01FIFTHSESSION000000E")
+		z := chainStub(t, m, home, "01FIFTHSESSION000000E")
 		g, err := m.GroupWith(t.Context(), z.SessionID(), parent.SessionID(), x.SessionID())
 		require.NoError(t, err)
 		assert.NotEqual(t, first.ID, g.ID)
@@ -381,10 +392,11 @@ func TestGroupWith(t *testing.T) {
 	})
 
 	t.Run("same_group_selection_answers_without_a_write", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, parent := newGroupFleet(t, store)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
-		x := chainStub(t, m, "01THIRDSESSION000000C")
+		m, parent, home := newGroupFleet(t, store)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
+		x := chainStub(t, m, home, "01THIRDSESSION000000C")
 		_, err := m.GroupWith(t.Context(), parent.SessionID(), child.SessionID())
 		require.NoError(t, err)
 		first, err := m.GroupWith(t.Context(), parent.SessionID(), x.SessionID())
@@ -400,8 +412,9 @@ func TestGroupWith(t *testing.T) {
 	})
 
 	t.Run("refuses_self_and_unknown_sessions", func(t *testing.T) {
-		m, parent := newGroupFleet(t, nil)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		t.Parallel()
+		m, parent, home := newGroupFleet(t, nil)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		_, err := m.GroupWith(t.Context(), parent.SessionID(), parent.SessionID())
 		require.ErrorIs(t, err, ErrGroupInvalid)
@@ -417,8 +430,9 @@ func TestGroupWith(t *testing.T) {
 	})
 
 	t.Run("refuses_two_ended_sessions", func(t *testing.T) {
-		m, parent := newGroupFleet(t, nil)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		t.Parallel()
+		m, parent, home := newGroupFleet(t, nil)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 		endStub(t, m, child)
 		endStub(t, m, parent)
 
@@ -431,8 +445,9 @@ func TestGroupWith(t *testing.T) {
 	})
 
 	t.Run("refuses_past_the_cap", func(t *testing.T) {
-		m, parent := newGroupFleet(t, nil)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		t.Parallel()
+		m, parent, home := newGroupFleet(t, nil)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 		m.mu.Lock()
 		for i := range maxGroups {
 			m.newGroupLocked([]string{"01FILLER0000000" + string(rune('a'+i))})
@@ -444,8 +459,9 @@ func TestGroupWith(t *testing.T) {
 	})
 
 	t.Run("dead_groups_reclaim_before_the_cap_counts", func(t *testing.T) {
-		m, parent := newGroupFleet(t, nil)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		t.Parallel()
+		m, parent, home := newGroupFleet(t, nil)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 		m.groupsAdopted.Store(true)
 		m.mu.Lock()
 		for i := range maxGroups {
@@ -460,12 +476,14 @@ func TestGroupWith(t *testing.T) {
 }
 
 func TestGroupSessions(t *testing.T) {
+	t.Parallel()
 	t.Run("moves_only_the_named_sessions", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, parent := newGroupFleet(t, store)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
-		x := chainStub(t, m, "01THIRDSESSION000000C")
-		y := chainStub(t, m, "01FOURTHSESSION00000D")
+		m, parent, home := newGroupFleet(t, store)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
+		x := chainStub(t, m, home, "01THIRDSESSION000000C")
+		y := chainStub(t, m, home, "01FOURTHSESSION00000D")
 		first, err := m.GroupWith(t.Context(), parent.SessionID(), child.SessionID())
 		require.NoError(t, err)
 		second, err := m.GroupWith(t.Context(), x.SessionID(), y.SessionID())
@@ -495,7 +513,8 @@ func TestGroupSessions(t *testing.T) {
 	})
 
 	t.Run("dedupes_and_refuses_small_batches", func(t *testing.T) {
-		m, parent := newGroupFleet(t, nil)
+		t.Parallel()
+		m, parent, _ := newGroupFleet(t, nil)
 
 		_, err := m.GroupSessions(t.Context(), []string{parent.SessionID(), parent.SessionID(), " "})
 		require.ErrorIs(t, err, ErrGroupInvalid)
@@ -504,8 +523,9 @@ func TestGroupSessions(t *testing.T) {
 	})
 
 	t.Run("refuses_unknown_and_all_ended", func(t *testing.T) {
-		m, parent := newGroupFleet(t, nil)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		t.Parallel()
+		m, parent, home := newGroupFleet(t, nil)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		_, err := m.GroupSessions(t.Context(), []string{parent.SessionID(), "01MISSING000000000"})
 		require.ErrorIs(t, err, ErrUnknownSession)
@@ -517,9 +537,10 @@ func TestGroupSessions(t *testing.T) {
 	})
 
 	t.Run("same_group_answers_without_a_write", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, parent := newGroupFleet(t, store)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		m, parent, home := newGroupFleet(t, store)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 		first, err := m.GroupWith(t.Context(), parent.SessionID(), child.SessionID())
 		require.NoError(t, err)
 
@@ -531,10 +552,11 @@ func TestGroupSessions(t *testing.T) {
 	})
 
 	t.Run("splits_a_subset_out_of_a_group", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, parent := newGroupFleet(t, store)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
-		third := chainStub(t, m, "01THIRDSESSION000000C")
+		m, parent, home := newGroupFleet(t, store)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
+		third := chainStub(t, m, home, "01THIRDSESSION000000C")
 		first, err := m.GroupWith(t.Context(), parent.SessionID(), child.SessionID())
 		require.NoError(t, err)
 		_, err = m.GroupWith(t.Context(), parent.SessionID(), third.SessionID())
@@ -552,8 +574,9 @@ func TestGroupSessions(t *testing.T) {
 	})
 
 	t.Run("refuses_past_the_cap", func(t *testing.T) {
-		m, parent := newGroupFleet(t, nil)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		t.Parallel()
+		m, parent, home := newGroupFleet(t, nil)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 		m.mu.Lock()
 		for i := range maxGroups {
 			m.newGroupLocked([]string{"01FILLER0000000" + string(rune('a'+i))})
@@ -566,10 +589,12 @@ func TestGroupSessions(t *testing.T) {
 }
 
 func TestGroupChainInherit(t *testing.T) {
+	t.Parallel()
 	t.Run("parent_grouped_takes_the_child", func(t *testing.T) {
-		m, parent := newGroupFleet(t, nil)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
-		mate := chainStub(t, m, "01THIRDSESSION000000C")
+		t.Parallel()
+		m, parent, home := newGroupFleet(t, nil)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
+		mate := chainStub(t, m, home, "01THIRDSESSION000000C")
 
 		g, err := m.GroupWith(t.Context(), parent.SessionID(), mate.SessionID())
 		require.NoError(t, err)
@@ -585,9 +610,10 @@ func TestGroupChainInherit(t *testing.T) {
 	})
 
 	t.Run("parent_ungrouped_opens_one", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, parent := newGroupFleet(t, store)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		m, parent, home := newGroupFleet(t, store)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		addChainRow(m, "chn_1", parent.SessionID(), child.SessionID())
 		m.inheritChainGroup(parent.SessionID(), child.SessionID())
@@ -604,11 +630,12 @@ func TestGroupChainInherit(t *testing.T) {
 	})
 
 	t.Run("descendants_follow_and_mates_stay", func(t *testing.T) {
-		m, parent := newGroupFleet(t, nil)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
-		deep := chainStub(t, m, "01THIRDSESSION000000C")
-		mate := chainStub(t, m, "01FOURTHSESSION00000D")
-		witness := chainStub(t, m, "01FIFTHSESSION000000E")
+		t.Parallel()
+		m, parent, home := newGroupFleet(t, nil)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
+		deep := chainStub(t, m, home, "01THIRDSESSION000000C")
+		mate := chainStub(t, m, home, "01FOURTHSESSION00000D")
+		witness := chainStub(t, m, home, "01FIFTHSESSION000000E")
 
 		g, err := m.GroupWith(t.Context(), parent.SessionID(), mate.SessionID())
 		require.NoError(t, err)
@@ -633,8 +660,9 @@ func TestGroupChainInherit(t *testing.T) {
 	})
 
 	t.Run("create_chain_opens_a_group", func(t *testing.T) {
-		m, parent := newChainFleet(t)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		t.Parallel()
+		m, parent, home := newChainFleet(t)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		_, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
 			ChainParams{ChildPrompt: "continue"})
@@ -648,9 +676,11 @@ func TestGroupChainInherit(t *testing.T) {
 }
 
 func TestGroupWorkspaceInherit(t *testing.T) {
+	t.Parallel()
 	t.Run("no_mate_stays_ungrouped", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, parent := newGroupFleet(t, store)
+		m, parent, _ := newGroupFleet(t, store)
 
 		// the lone session of its directory lists ungrouped, nothing writes
 		assert.Nil(t, m.inheritWorkspaceGroup(parent.SessionID(), "/repo"))
@@ -660,17 +690,18 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 	})
 
 	t.Run("joins_the_directory_group", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, parent := newGroupFleet(t, store)
+		m, parent, home := newGroupFleet(t, store)
 		dir := t.TempDir()
-		mate := chainStubWorkspace(t, m, "01MATESESSION00000A", dir)
-		mate2 := chainStubWorkspace(t, m, "01MATE2SESSION00000B", dir)
+		mate := chainStubWorkspace(t, m, home, "01MATESESSION00000A", dir)
+		mate2 := chainStubWorkspace(t, m, home, "01MATE2SESSION00000B", dir)
 
 		// the directory's own group takes the launch in
 		g, err := m.GroupWith(t.Context(), mate.SessionID(), mate2.SessionID())
 		require.NoError(t, err)
 
-		fresh := chainStubWorkspace(t, m, "01FRESHSESSION0000C", dir)
+		fresh := chainStubWorkspace(t, m, home, "01FRESHSESSION0000C", dir)
 		got := m.inheritWorkspaceGroup(fresh.SessionID(), dir)
 		require.NotNil(t, got)
 		assert.Equal(t, "joined", got.Action)
@@ -690,16 +721,17 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 	})
 
 	t.Run("cross_directory_group_left_alone", func(t *testing.T) {
-		m, _ := newGroupFleet(t, nil)
+		t.Parallel()
+		m, _, home := newGroupFleet(t, nil)
 		dir := t.TempDir()
-		mate := chainStubWorkspace(t, m, "01MATESESSION00000A", dir)
+		mate := chainStubWorkspace(t, m, home, "01MATESESSION00000A", dir)
 
 		// a manual group spanning directories is not the directory's group
-		outsider := chainStub(t, m, "01OTHERSESSION0000B")
+		outsider := chainStub(t, m, home, "01OTHERSESSION0000B")
 		_, err := m.GroupWith(t.Context(), mate.SessionID(), outsider.SessionID())
 		require.NoError(t, err)
 
-		fresh := chainStubWorkspace(t, m, "01FRESHSESSION0000C", dir)
+		fresh := chainStubWorkspace(t, m, home, "01FRESHSESSION0000C", dir)
 		got := m.inheritWorkspaceGroup(fresh.SessionID(), dir)
 		require.NotNil(t, got)
 		assert.Equal(t, "skipped", got.Action)
@@ -709,11 +741,12 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 	})
 
 	t.Run("mixed_group_left_alone", func(t *testing.T) {
-		m, _ := newGroupFleet(t, nil)
+		t.Parallel()
+		m, _, home := newGroupFleet(t, nil)
 		dir := t.TempDir()
 		other := t.TempDir()
-		mate := chainStubWorkspace(t, m, "01MATESESSION00000A", dir)
-		away := activeStubWorkspace(t, m, "01AWAYMEMBER00000B", other)
+		mate := chainStubWorkspace(t, m, home, "01MATESESSION00000A", dir)
+		away := activeStubWorkspace(t, m, home, "01AWAYMEMBER00000B", other)
 
 		_, err := m.GroupWith(t.Context(), mate.SessionID(), away.SessionID())
 		require.NoError(t, err)
@@ -721,7 +754,7 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 
 		// the group's live members all sit in dir, but its ended member ran
 		// elsewhere: mixed groups never absorb a launch
-		fresh := chainStubWorkspace(t, m, "01FRESHSESSION0000C", dir)
+		fresh := chainStubWorkspace(t, m, home, "01FRESHSESSION0000C", dir)
 		got := m.inheritWorkspaceGroup(fresh.SessionID(), dir)
 		require.NotNil(t, got)
 		assert.Equal(t, "skipped", got.Action)
@@ -737,15 +770,16 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 	})
 
 	t.Run("oneshot_mate_stays_out", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, _ := newGroupFleet(t, store)
+		m, _, home := newGroupFleet(t, store)
 		dir := t.TempDir()
-		mate := chainStubWorkspace(t, m, "01MATESESSION00000A", dir)
-		oneshotStubWorkspace(t, m, "01ONESHOTSTUB0000D", dir)
+		mate := chainStubWorkspace(t, m, home, "01MATESESSION00000A", dir)
+		oneshotStubWorkspace(t, m, home, "01ONESHOTSTUB0000D", dir)
 
 		// the transient cli run in the same directory is not a mate: the group
 		// opens over the real sessions alone and counts what it holds
-		fresh := chainStubWorkspace(t, m, "01FRESHSESSION0000C", dir)
+		fresh := chainStubWorkspace(t, m, home, "01FRESHSESSION0000C", dir)
 		got := m.inheritWorkspaceGroup(fresh.SessionID(), dir)
 		require.NotNil(t, got)
 		assert.Equal(t, "created", got.Action)
@@ -758,18 +792,19 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 	})
 
 	t.Run("oneshot_never_anchors_or_counts", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, _ := newGroupFleet(t, store)
+		m, _, home := newGroupFleet(t, store)
 		dir := t.TempDir()
-		mate := chainStubWorkspace(t, m, "01MATESESSION00000A", dir)
-		transient := oneshotStubWorkspace(t, m, "01ONESHOTSTUB0000D", dir)
+		mate := chainStubWorkspace(t, m, home, "01MATESESSION00000A", dir)
+		transient := oneshotStubWorkspace(t, m, home, "01ONESHOTSTUB0000D", dir)
 
 		// the manual group still anchors on its real member; the transient
 		// member neither blocks the match nor counts in the announcement
 		g, err := m.GroupWith(t.Context(), mate.SessionID(), transient.SessionID())
 		require.NoError(t, err)
 
-		fresh := chainStubWorkspace(t, m, "01FRESHSESSION0000C", dir)
+		fresh := chainStubWorkspace(t, m, home, "01FRESHSESSION0000C", dir)
 		got := m.inheritWorkspaceGroup(fresh.SessionID(), dir)
 		require.NotNil(t, got)
 		assert.Equal(t, "joined", got.Action)
@@ -778,11 +813,12 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 	})
 
 	t.Run("oneshot_launch_stays_out", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, _ := newGroupFleet(t, store)
+		m, _, home := newGroupFleet(t, store)
 		dir := t.TempDir()
-		mate := chainStubWorkspace(t, m, "01MATESESSION00000A", dir)
-		transient := oneshotStubWorkspace(t, m, "01ONESHOTSTUB0000D", dir)
+		mate := chainStubWorkspace(t, m, home, "01MATESESSION00000A", dir)
+		transient := oneshotStubWorkspace(t, m, home, "01ONESHOTSTUB0000D", dir)
 
 		// an adopted transient groups nothing and announces nothing, whatever
 		// its directory holds
@@ -794,19 +830,20 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 	})
 
 	t.Run("multiple_directory_groups_left_alone", func(t *testing.T) {
-		m, _ := newGroupFleet(t, nil)
+		t.Parallel()
+		m, _, home := newGroupFleet(t, nil)
 		dir := t.TempDir()
-		a := chainStubWorkspace(t, m, "01MATEASESSION00000A", dir)
-		b := chainStubWorkspace(t, m, "01MATEBSESSION00000B", dir)
-		c := chainStubWorkspace(t, m, "01MATECSESSION00000C", dir)
-		d := chainStubWorkspace(t, m, "01MATEDSESSION00000D", dir)
+		a := chainStubWorkspace(t, m, home, "01MATEASESSION00000A", dir)
+		b := chainStubWorkspace(t, m, home, "01MATEBSESSION00000B", dir)
+		c := chainStubWorkspace(t, m, home, "01MATECSESSION00000C", dir)
+		d := chainStubWorkspace(t, m, home, "01MATEDSESSION00000D", dir)
 		_, err := m.GroupWith(t.Context(), a.SessionID(), b.SessionID())
 		require.NoError(t, err)
 		_, err = m.GroupWith(t.Context(), c.SessionID(), d.SessionID())
 		require.NoError(t, err)
 
 		// two directory groups is a split the user made, do not guess one
-		fresh := chainStubWorkspace(t, m, "01FRESHSESSION0000E", dir)
+		fresh := chainStubWorkspace(t, m, home, "01FRESHSESSION0000E", dir)
 		got := m.inheritWorkspaceGroup(fresh.SessionID(), dir)
 		require.NotNil(t, got)
 		assert.Equal(t, "skipped", got.Action)
@@ -816,13 +853,14 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 	})
 
 	t.Run("ungrouped_mates_open_one", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, parent := newGroupFleet(t, store)
+		m, parent, home := newGroupFleet(t, store)
 		dir := t.TempDir()
-		first := chainStubWorkspace(t, m, "01MATESESSION00000A", dir)
+		first := chainStubWorkspace(t, m, home, "01MATESESSION00000A", dir)
 
 		// the directory's second launch groups with its ungrouped mate
-		second := chainStubWorkspace(t, m, "01FRESHSESSION0000C", dir)
+		second := chainStubWorkspace(t, m, home, "01FRESHSESSION0000C", dir)
 		got := m.inheritWorkspaceGroup(second.SessionID(), dir)
 		require.NotNil(t, got)
 		assert.Equal(t, "created", got.Action)
@@ -841,24 +879,26 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 	})
 
 	t.Run("ended_mate_left_alone", func(t *testing.T) {
-		m, _ := newGroupFleet(t, nil)
+		t.Parallel()
+		m, _, home := newGroupFleet(t, nil)
 		dir := t.TempDir()
-		mate := chainStubWorkspace(t, m, "01MATESESSION00000A", dir)
+		mate := chainStubWorkspace(t, m, home, "01MATESESSION00000A", dir)
 		endStub(t, m, mate)
 
 		// an ended row is not a session to group with any more
-		fresh := chainStubWorkspace(t, m, "01FRESHSESSION0000C", dir)
+		fresh := chainStubWorkspace(t, m, home, "01FRESHSESSION0000C", dir)
 		assert.Nil(t, m.inheritWorkspaceGroup(fresh.SessionID(), dir))
 		_, ok := groupOfSession(t, m, fresh.SessionID())
 		assert.False(t, ok)
 	})
 
 	t.Run("ended_same_directory_member_still_joins", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, _ := newGroupFleet(t, store)
+		m, _, home := newGroupFleet(t, store)
 		dir := t.TempDir()
-		liveMate := chainStubWorkspace(t, m, "01MATESESSION00000A", dir)
-		deadMate := activeStubWorkspace(t, m, "01DEADMATE0000000C", dir)
+		liveMate := chainStubWorkspace(t, m, home, "01MATESESSION00000A", dir)
+		deadMate := activeStubWorkspace(t, m, home, "01DEADMATE0000000C", dir)
 
 		g, err := m.GroupWith(t.Context(), liveMate.SessionID(), deadMate.SessionID())
 		require.NoError(t, err)
@@ -866,7 +906,7 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 
 		// a pure group stays the directory's even after a member ends: the
 		// launch joins and the announcement counts the live ones only
-		fresh := chainStubWorkspace(t, m, "01FRESHSESSION0000D", dir)
+		fresh := chainStubWorkspace(t, m, home, "01FRESHSESSION0000D", dir)
 		got := m.inheritWorkspaceGroup(fresh.SessionID(), dir)
 		require.NotNil(t, got)
 		assert.Equal(t, "joined", got.Action)
@@ -880,12 +920,13 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 	})
 
 	t.Run("stored_membership_survives_resume", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, parent := newGroupFleet(t, store)
+		m, parent, home := newGroupFleet(t, store)
 		dir := t.TempDir()
-		mate := chainStubWorkspace(t, m, "01MATESESSION00000A", dir)
+		mate := chainStubWorkspace(t, m, home, "01MATESESSION00000A", dir)
 
-		outsider := chainStub(t, m, "01OTHERSESSION0000B")
+		outsider := chainStub(t, m, home, "01OTHERSESSION0000B")
 		g, err := m.GroupWith(t.Context(), parent.SessionID(), outsider.SessionID())
 		require.NoError(t, err)
 		before := store.rowOf(g.ID).UpdatedAt
@@ -905,11 +946,12 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 	})
 
 	t.Run("dissolved_directory_stays_dissolved", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, _ := newGroupFleet(t, store)
+		m, _, home := newGroupFleet(t, store)
 		dir := t.TempDir()
-		a := chainStubWorkspace(t, m, "01MATEASESSION00000A", dir)
-		b := chainStubWorkspace(t, m, "01MATEBSESSION00000B", dir)
+		a := chainStubWorkspace(t, m, home, "01MATEASESSION00000A", dir)
+		b := chainStubWorkspace(t, m, home, "01MATEBSESSION00000B", dir)
 		g, err := m.GroupWith(t.Context(), a.SessionID(), b.SessionID())
 		require.NoError(t, err)
 
@@ -919,7 +961,7 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 
 		// the next launch in the dissolved directory stays ungrouped, and the
 		// skipped answer names the pause so the client can explain it
-		fresh := chainStubWorkspace(t, m, "01FRESHSESSION0000C", dir)
+		fresh := chainStubWorkspace(t, m, home, "01FRESHSESSION0000C", dir)
 		got := m.inheritWorkspaceGroup(fresh.SessionID(), dir)
 		require.NotNil(t, got)
 		assert.Equal(t, "skipped", got.Action)
@@ -930,19 +972,20 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 		// a manual group says auto-grouping may return there
 		_, err = m.GroupWith(t.Context(), a.SessionID(), b.SessionID())
 		require.NoError(t, err)
-		fresh2 := chainStubWorkspace(t, m, "01FRESH2SESSION0000D", dir)
+		fresh2 := chainStubWorkspace(t, m, home, "01FRESH2SESSION0000D", dir)
 		got = m.inheritWorkspaceGroup(fresh2.SessionID(), dir)
 		require.NotNil(t, got)
 		assert.Equal(t, "joined", got.Action)
 	})
 
 	t.Run("same_group_noop_keeps_pause", func(t *testing.T) {
-		m, _ := newGroupFleet(t, nil)
+		t.Parallel()
+		m, _, home := newGroupFleet(t, nil)
 		dir := t.TempDir()
-		a := chainStubWorkspace(t, m, "01MATEASESSION00000A", dir)
-		b := chainStubWorkspace(t, m, "01MATEBSESSION00000B", dir)
-		c := chainStubWorkspace(t, m, "01MATECSESSION00000C", dir)
-		d := chainStubWorkspace(t, m, "01MATEDSESSION00000D", dir)
+		a := chainStubWorkspace(t, m, home, "01MATEASESSION00000A", dir)
+		b := chainStubWorkspace(t, m, home, "01MATEBSESSION00000B", dir)
+		c := chainStubWorkspace(t, m, home, "01MATECSESSION00000C", dir)
+		d := chainStubWorkspace(t, m, home, "01MATEDSESSION00000D", dir)
 		_, err := m.GroupWith(t.Context(), a.SessionID(), b.SessionID())
 		require.NoError(t, err)
 		g2, err := m.GroupWith(t.Context(), c.SessionID(), d.SessionID())
@@ -973,10 +1016,11 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 	})
 
 	t.Run("last_member_removal_pauses", func(t *testing.T) {
-		m, _ := newGroupFleet(t, nil)
+		t.Parallel()
+		m, _, home := newGroupFleet(t, nil)
 		dir := t.TempDir()
-		a := chainStubWorkspace(t, m, "01MATEASESSION00000A", dir)
-		b := chainStubWorkspace(t, m, "01MATEBSESSION00000B", dir)
+		a := chainStubWorkspace(t, m, home, "01MATEASESSION00000A", dir)
+		b := chainStubWorkspace(t, m, home, "01MATEBSESSION00000B", dir)
 		_, err := m.GroupWith(t.Context(), a.SessionID(), b.SessionID())
 		require.NoError(t, err)
 
@@ -988,7 +1032,7 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 		assert.Equal(t, filepath.Clean(dir), paused) // the last member paused
 
 		// the next launch in that directory stays ungrouped
-		fresh := chainStubWorkspace(t, m, "01FRESHSESSION0000C", dir)
+		fresh := chainStubWorkspace(t, m, home, "01FRESHSESSION0000C", dir)
 		got := m.inheritWorkspaceGroup(fresh.SessionID(), dir)
 		require.NotNil(t, got)
 		assert.Equal(t, "skipped", got.Action)
@@ -996,10 +1040,11 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 	})
 
 	t.Run("last_live_removal_pauses", func(t *testing.T) {
-		m, _ := newGroupFleet(t, nil)
+		t.Parallel()
+		m, _, home := newGroupFleet(t, nil)
 		dir := t.TempDir()
-		a := chainStubWorkspace(t, m, "01MATEASESSION00000A", dir)
-		b := chainStubWorkspace(t, m, "01MATEBSESSION00000B", dir)
+		a := chainStubWorkspace(t, m, home, "01MATEASESSION00000A", dir)
+		b := chainStubWorkspace(t, m, home, "01MATEBSESSION00000B", dir)
 		_, err := m.GroupWith(t.Context(), a.SessionID(), b.SessionID())
 		require.NoError(t, err)
 		endStub(t, m, b)
@@ -1011,10 +1056,11 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 	})
 
 	t.Run("grouped_session_in_a_paused_directory_reports_no_skip", func(t *testing.T) {
-		m, _ := newGroupFleet(t, nil)
+		t.Parallel()
+		m, _, home := newGroupFleet(t, nil)
 		dir := t.TempDir()
-		a := chainStubWorkspace(t, m, "01MATEASESSION00000A", dir)
-		b := chainStubWorkspace(t, m, "01MATEBSESSION00000B", dir)
+		a := chainStubWorkspace(t, m, home, "01MATEASESSION00000A", dir)
+		b := chainStubWorkspace(t, m, home, "01MATEBSESSION00000B", dir)
 		_, err := m.GroupWith(t.Context(), a.SessionID(), b.SessionID())
 		require.NoError(t, err)
 		m.mu.Lock()
@@ -1026,10 +1072,11 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 	})
 
 	t.Run("undo_dissolve_keeps_auto_grouping", func(t *testing.T) {
-		m, _ := newGroupFleet(t, nil)
+		t.Parallel()
+		m, _, home := newGroupFleet(t, nil)
 		dir := t.TempDir()
-		a := chainStubWorkspace(t, m, "01MATEASESSION00000A", dir)
-		b := chainStubWorkspace(t, m, "01MATEBSESSION00000B", dir)
+		a := chainStubWorkspace(t, m, home, "01MATEASESSION00000A", dir)
+		b := chainStubWorkspace(t, m, home, "01MATEBSESSION00000B", dir)
 		g, err := m.GroupWith(t.Context(), a.SessionID(), b.SessionID())
 		require.NoError(t, err)
 
@@ -1043,24 +1090,25 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 		assert.False(t, still)
 
 		// so the next launch groups again
-		fresh := chainStubWorkspace(t, m, "01FRESHSESSION0000C", dir)
+		fresh := chainStubWorkspace(t, m, home, "01FRESHSESSION0000C", dir)
 		got := m.inheritWorkspaceGroup(fresh.SessionID(), dir)
 		require.NotNil(t, got)
 		assert.Equal(t, "created", got.Action)
 	})
 
 	t.Run("resume_groups_the_session", func(t *testing.T) {
-		m, _ := newGroupFleet(t, nil)
+		t.Parallel()
+		m, _, home := newGroupFleet(t, nil)
 		dir := t.TempDir()
-		a := chainStubWorkspace(t, m, "01MATEASESSION00000A", dir)
-		b := chainStubWorkspace(t, m, "01MATEBSESSION00000B", dir)
+		a := chainStubWorkspace(t, m, home, "01MATEASESSION00000A", dir)
+		b := chainStubWorkspace(t, m, home, "01MATEBSESSION00000B", dir)
 		g, err := m.GroupWith(t.Context(), a.SessionID(), b.SessionID())
 		require.NoError(t, err)
 		_, err = m.DissolveGroup(t.Context(), g.ID, true)
 		require.NoError(t, err)
 
 		// the paused directory stands the next launch down
-		fresh := chainStubWorkspace(t, m, "01FRESHSESSION0000C", dir)
+		fresh := chainStubWorkspace(t, m, home, "01FRESHSESSION0000C", dir)
 		got := m.inheritWorkspaceGroup(fresh.SessionID(), dir)
 		require.NotNil(t, got)
 		assert.Equal(t, "skipped", got.Action)
@@ -1080,21 +1128,24 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 	})
 
 	t.Run("paused_directory_survives_restart", func(t *testing.T) {
-		testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		settings := newSettingsMemStore()
 		m := New(Options{
-			Log:          testLogger(),
-			PollInterval: testPoll,
-			BackoffBase:  testBackoff,
-			BackoffMax:   testBackoffHi,
-			GroupStore:   newMemGroupStore(),
-			SettingStore: settings,
+			Log:           testLogger(),
+			Discover:      discoverAt(home),
+			SavedSessions: savedAt(home),
+			PollInterval:  testPoll,
+			BackoffBase:   testBackoff,
+			BackoffMax:    testBackoffHi,
+			GroupStore:    newMemGroupStore(),
+			SettingStore:  settings,
 		})
 		m.Start(t.Context())
 		t.Cleanup(m.Stop)
 		dir := t.TempDir()
-		a := chainStubWorkspace(t, m, "01MATEASESSION00000A", dir)
-		b := chainStubWorkspace(t, m, "01MATEBSESSION00000B", dir)
+		a := chainStubWorkspace(t, m, home, "01MATEASESSION00000A", dir)
+		b := chainStubWorkspace(t, m, home, "01MATEBSESSION00000B", dir)
 		g, err := m.GroupWith(t.Context(), a.SessionID(), b.SessionID())
 		require.NoError(t, err)
 		_, err = m.DissolveGroup(t.Context(), g.ID, true)
@@ -1102,18 +1153,19 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 		m.Stop()
 
 		// a fresh manager over the same settings store loads the pause
-		testutil.IsolateHome(t)
 		reborn := New(Options{
-			Log:          testLogger(),
-			PollInterval: testPoll,
-			BackoffBase:  testBackoff,
-			BackoffMax:   testBackoffHi,
-			GroupStore:   newMemGroupStore(),
-			SettingStore: settings,
+			Log:           testLogger(),
+			Discover:      discoverAt(home),
+			SavedSessions: savedAt(home),
+			PollInterval:  testPoll,
+			BackoffBase:   testBackoff,
+			BackoffMax:    testBackoffHi,
+			GroupStore:    newMemGroupStore(),
+			SettingStore:  settings,
 		})
 		reborn.Start(t.Context())
 		t.Cleanup(reborn.Stop)
-		mate := chainStubWorkspace(t, reborn, "01MATECSESSION00000C", dir)
+		mate := chainStubWorkspace(t, reborn, home, "01MATECSESSION00000C", dir)
 		got := reborn.inheritWorkspaceGroup(mate.SessionID(), dir)
 		require.NotNil(t, got)
 		assert.Equal(t, "skipped", got.Action)
@@ -1121,12 +1173,24 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 	})
 
 	t.Run("switch_off_stands_down", func(t *testing.T) {
+		t.Parallel()
 		store := newSettingsMemStore()
-		bin, _ := fakeNamerBin(t)
-		m, _ := newTestFleetWithSettings(t, store, bin)
+		home := testutil.IsolateDir(t)
+		m := New(Options{
+			Log:           testLogger(),
+			Discover:      discoverAt(home),
+			SavedSessions: savedAt(home),
+			PollInterval:  testPoll,
+			BackoffBase:   testBackoff,
+			BackoffMax:    testBackoffHi,
+			AjentBin:      fakeNamerBinOnly(t),
+			SettingStore:  store,
+		})
+		m.Start(t.Context())
+		t.Cleanup(m.Stop)
 		dir := t.TempDir()
-		first := chainStubWorkspace(t, m, "01MATESESSION00000A", dir)
-		second := chainStubWorkspace(t, m, "01FRESHSESSION0000C", dir)
+		first := chainStubWorkspace(t, m, home, "01MATESESSION00000A", dir)
+		second := chainStubWorkspace(t, m, home, "01FRESHSESSION0000C", dir)
 
 		// the flip only stands down future launches, nothing reorganizes rows
 		require.NoError(t, m.SetAutoGroupLaunches(t.Context(), false))
@@ -1138,7 +1202,7 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 
 		// flipping back on groups the next launch again
 		require.NoError(t, m.SetAutoGroupLaunches(t.Context(), true))
-		third := chainStubWorkspace(t, m, "01THIRDSESSION0000D", dir)
+		third := chainStubWorkspace(t, m, home, "01THIRDSESSION0000D", dir)
 		got := m.inheritWorkspaceGroup(third.SessionID(), dir)
 		require.NotNil(t, got)
 		assert.Equal(t, "created", got.Action)
@@ -1149,10 +1213,11 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 	})
 
 	t.Run("past_the_cap_leaves_ungrouped", func(t *testing.T) {
-		m, _ := newGroupFleet(t, nil)
+		t.Parallel()
+		m, _, home := newGroupFleet(t, nil)
 		dir := t.TempDir()
-		first := chainStubWorkspace(t, m, "01MATESESSION00000A", dir)
-		second := chainStubWorkspace(t, m, "01FRESHSESSION0000C", dir)
+		first := chainStubWorkspace(t, m, home, "01MATESESSION00000A", dir)
+		second := chainStubWorkspace(t, m, home, "01FRESHSESSION0000C", dir)
 		m.mu.Lock()
 		for i := range maxGroups {
 			m.newGroupLocked([]string{"01FILLER0000000" + string(rune('a'+i))})
@@ -1171,10 +1236,12 @@ func TestGroupWorkspaceInherit(t *testing.T) {
 }
 
 func TestGroupUpdate(t *testing.T) {
+	t.Parallel()
 	t.Run("renames_recolors_and_clears", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, parent := newGroupFleet(t, store)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		m, parent, home := newGroupFleet(t, store)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 		g, err := m.GroupWith(t.Context(), parent.SessionID(), child.SessionID())
 		require.NoError(t, err)
 
@@ -1191,8 +1258,9 @@ func TestGroupUpdate(t *testing.T) {
 	})
 
 	t.Run("clips_overlong_names", func(t *testing.T) {
-		m, parent := newGroupFleet(t, nil)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		t.Parallel()
+		m, parent, home := newGroupFleet(t, nil)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 		g, err := m.GroupWith(t.Context(), parent.SessionID(), child.SessionID())
 		require.NoError(t, err)
 
@@ -1202,9 +1270,10 @@ func TestGroupUpdate(t *testing.T) {
 	})
 
 	t.Run("refused_patches_write_nothing", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, parent := newGroupFleet(t, store)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		m, parent, home := newGroupFleet(t, store)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 		g, err := m.GroupWith(t.Context(), parent.SessionID(), child.SessionID())
 		require.NoError(t, err)
 		before := store.rowOf(g.ID)
@@ -1223,10 +1292,12 @@ func TestGroupUpdate(t *testing.T) {
 }
 
 func TestGroupPrune(t *testing.T) {
+	t.Parallel()
 	t.Run("all_ended_dissolves", func(t *testing.T) {
+		t.Parallel()
 		store := newMemGroupStore()
-		m, parent := newGroupFleet(t, store)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		m, parent, home := newGroupFleet(t, store)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		g, err := m.GroupWith(t.Context(), parent.SessionID(), child.SessionID())
 		require.NoError(t, err)
@@ -1244,8 +1315,9 @@ func TestGroupPrune(t *testing.T) {
 	})
 
 	t.Run("one_live_member_persists", func(t *testing.T) {
-		m, parent := newGroupFleet(t, nil)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		t.Parallel()
+		m, parent, home := newGroupFleet(t, nil)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		g, err := m.GroupWith(t.Context(), parent.SessionID(), child.SessionID())
 		require.NoError(t, err)
@@ -1261,7 +1333,8 @@ func TestGroupPrune(t *testing.T) {
 	})
 
 	t.Run("unknown_members_wait_out_the_grace", func(t *testing.T) {
-		m, _ := newGroupFleet(t, nil)
+		t.Parallel()
+		m, _, _ := newGroupFleet(t, nil)
 
 		// a membership row naming no listed session: unknown until discovery settles
 		var g Group
@@ -1285,8 +1358,9 @@ func TestGroupPrune(t *testing.T) {
 	})
 
 	t.Run("remove_emptying_the_group_reclaims_it", func(t *testing.T) {
-		m, parent := newGroupFleet(t, nil)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		t.Parallel()
+		m, parent, home := newGroupFleet(t, nil)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		g, err := m.GroupWith(t.Context(), parent.SessionID(), child.SessionID())
 		require.NoError(t, err)
@@ -1305,9 +1379,11 @@ func TestGroupPrune(t *testing.T) {
 }
 
 func TestGroupFactsFold(t *testing.T) {
+	t.Parallel()
 	t.Run("listing_and_attention_carry_the_facts", func(t *testing.T) {
-		m, parent := newChainFleet(t)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		t.Parallel()
+		m, parent, home := newChainFleet(t)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		g, err := m.GroupWith(t.Context(), parent.SessionID(), child.SessionID())
 		require.NoError(t, err)
@@ -1333,8 +1409,9 @@ func TestGroupFactsFold(t *testing.T) {
 	})
 
 	t.Run("fully_ended_group_folds_nothing", func(t *testing.T) {
-		m, parent := newChainFleet(t)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		t.Parallel()
+		m, parent, home := newChainFleet(t)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		_, err := m.GroupWith(t.Context(), parent.SessionID(), child.SessionID())
 		require.NoError(t, err)
@@ -1354,9 +1431,10 @@ func TestGroupFactsFold(t *testing.T) {
 }
 
 func TestGroupPersistence(t *testing.T) {
+	t.Parallel()
 	store := newMemGroupStore()
-	m1, parent := newGroupFleet(t, store)
-	child := chainStub(t, m1, "01CHILDSESSION00000B")
+	m1, parent, home := newGroupFleet(t, store)
+	child := chainStub(t, m1, home, "01CHILDSESSION00000B")
 
 	g, err := m1.GroupWith(t.Context(), parent.SessionID(), child.SessionID())
 	require.NoError(t, err)
@@ -1391,9 +1469,9 @@ func TestGroupPersistence(t *testing.T) {
 
 // oneshotStubWorkspace stubs a transient cli-prompted run in one workspace:
 // the registry record and hello both mark it one-shot.
-func oneshotStubWorkspace(t *testing.T, m *Manager, sessionID, workspace string) *fleettest.Stub {
+func oneshotStubWorkspace(t *testing.T, m *Manager, home, sessionID, workspace string) *fleettest.Stub {
 	t.Helper()
-	f := fleettest.New(t, os.Getenv(paths.EnvHome), fleettest.Options{
+	f := fleettest.New(t, home, fleettest.Options{
 		SessionID: sessionID,
 		Oneshot:   true,
 	})
@@ -1408,9 +1486,9 @@ func oneshotStubWorkspace(t *testing.T, m *Manager, sessionID, workspace string)
 // activeStubWorkspace stubs a workspace session that did something: the
 // transcript keeps its ended row listed in that workspace instead of dropping
 // as an empty run.
-func activeStubWorkspace(t *testing.T, m *Manager, sessionID, workspace string) *fleettest.Stub {
+func activeStubWorkspace(t *testing.T, m *Manager, home, sessionID, workspace string) *fleettest.Stub {
 	t.Helper()
-	f := fleettest.New(t, os.Getenv(paths.EnvHome), fleettest.Options{SessionID: sessionID})
+	f := fleettest.New(t, home, fleettest.Options{SessionID: sessionID})
 	f.SetSnapshot(ctl.State{
 		Session: ctl.Session{ID: sessionID}, Workspace: workspace, Cwd: workspace,
 	})

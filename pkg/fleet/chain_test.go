@@ -19,7 +19,6 @@ import (
 	"github.com/jentfoo/ajent-swarm/pkg/testutil"
 	"github.com/jentfoo/ajent/pkg/ctl"
 	"github.com/jentfoo/ajent/pkg/llm"
-	"github.com/jentfoo/ajent/pkg/paths"
 	"github.com/jentfoo/ajent/pkg/session"
 )
 
@@ -32,11 +31,13 @@ const (
 // newChainFleet starts a fast manager plus one serving stub named parent,
 // whose transcript is written before the fleet attaches so the backfill
 // carries it.
-func newChainFleet(t *testing.T, transcript ...session.Entry) (*Manager, *fleettest.Stub) {
+func newChainFleet(t *testing.T, transcript ...session.Entry) (*Manager, *fleettest.Stub, string) {
 	t.Helper()
-	home := testutil.IsolateHome(t)
+	home := testutil.IsolateDir(t)
 	m := New(Options{
 		Log:            testLogger(),
+		Discover:       discoverAt(home),
+		SavedSessions:  savedAt(home),
 		PollInterval:   testPoll,
 		BackoffBase:    testBackoff,
 		BackoffMax:     testBackoffHi,
@@ -55,15 +56,15 @@ func newChainFleet(t *testing.T, transcript ...session.Entry) (*Manager, *fleett
 	// every parent stub enters with a completed prior turn, so a bare chain
 	// starts from a real review point rather than an unexplained idle row
 	f.Broadcast(ctl.EventTurnEnd, ctl.TurnEndData{Stop: "end_turn"})
-	return m, f
+	return m, f, home
 }
 
 // chainStub binds a second serving stub beside an existing fleet, sharing
 // the fleet's isolated home. The transcript writes before the registry does,
 // so the fleet's attach backfill carries it.
-func chainStub(t *testing.T, m *Manager, sessionID string, transcript ...session.Entry) *fleettest.Stub {
+func chainStub(t *testing.T, m *Manager, home, sessionID string, transcript ...session.Entry) *fleettest.Stub {
 	t.Helper()
-	f := fleettest.New(t, os.Getenv(paths.EnvHome), fleettest.Options{SessionID: sessionID})
+	f := fleettest.New(t, home, fleettest.Options{SessionID: sessionID})
 	f.SetSnapshot(ctl.State{Session: ctl.Session{ID: f.SessionID()}})
 	if len(transcript) > 0 {
 		f.WriteTranscript(t, transcript...)
@@ -78,6 +79,14 @@ func assistantEntry(t *testing.T, id, parent, text string) session.Entry {
 	t.Helper()
 	return mustEntry(t, id, parent, session.TypeMessage,
 		session.MessageData{Message: llm.Text(llm.RoleAssistant, text)})
+}
+
+// failedEntry builds one assistant message entry whose turn stopped with an
+// error, the trace a failed turn leaves in a recording.
+func failedEntry(t *testing.T, id, parent, text string) session.Entry {
+	t.Helper()
+	return mustEntry(t, id, parent, session.TypeMessage,
+		session.MessageData{Message: llm.Text(llm.RoleAssistant, text), Stop: llm.StopError})
 }
 
 // chainStateOf reads one chain's state from the registry snapshot.
@@ -122,6 +131,7 @@ func childSubmits(f *fleettest.Stub) []string {
 func TestChainLine(t *testing.T) {
 	t.Parallel()
 	t.Run("wraps_tail_and_prompt", func(t *testing.T) {
+		t.Parallel()
 		line := chainLine(strings.Repeat("x", 9000), "continue")
 		require.True(t, strings.HasPrefix(line, chainLineHeader+"\n"))
 		require.True(t, strings.HasSuffix(line, chainLineSep+"continue"))
@@ -156,6 +166,53 @@ func TestChainHeld(t *testing.T) {
 	}
 }
 
+// TestTurnFailed pins the stop facts a chain reads as a failed turn: the
+// digest's own failure vocabulary, every other end is a review point.
+func TestTurnFailed(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		stop   string
+		stopEr string
+		want   bool
+	}{
+		{name: "idle"},
+		{name: "end_turn", stop: "end_turn"},
+		{name: "aborted", stop: "aborted"},
+		{name: "max_tokens", stop: "max_tokens"},
+		{name: "stop_error", stop: "error", want: true},
+		{name: "transport_error", stopEr: "provider 500", want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			st := Status{digestFacts: digestFacts{LastStop: tc.stop, LastStopErr: tc.stopEr}}
+			assert.Equal(t, tc.want, turnFailed(&st))
+		})
+	}
+}
+
+// TestChainInReview pins the review-point rule: a clean turn end at or after
+// the stamp releases, a failed one never does, work in flight never does.
+func TestChainInReview(t *testing.T) {
+	t.Parallel()
+
+	ended := func(facts digestFacts) *Status { return &Status{digestFacts: facts} }
+	clean := digestFacts{LastTurnEnd: 20, LastStop: "end_turn"}
+	assert.True(t, chainInReview(ended(clean), 0))
+	assert.True(t, chainInReview(ended(clean), 20))
+	assert.False(t, chainInReview(ended(clean), 21)) // the turn predates the stamp
+	// no turn ever ended
+	assert.False(t, chainInReview(ended(digestFacts{LastStop: "end_turn"}), 0))
+
+	assert.False(t, chainInReview(ended(digestFacts{LastTurnEnd: 20, LastStopErr: "provider 500"}), 0))
+	assert.False(t, chainInReview(ended(digestFacts{LastTurnEnd: 20, LastStop: "error"}), 0))
+	busy := clean
+	busy.Running = true
+	assert.False(t, chainInReview(ended(busy), 0))
+}
+
 func TestChainDeliveryHeld(t *testing.T) {
 	t.Parallel()
 
@@ -184,9 +241,9 @@ func TestChainDeliveryHeld(t *testing.T) {
 
 // chainStubWorkspace binds a serving stub whose live row carries a real
 // workspace, so chain command tests can run against a directory that exists.
-func chainStubWorkspace(t *testing.T, m *Manager, sessionID, workspace string) *fleettest.Stub {
+func chainStubWorkspace(t *testing.T, m *Manager, home, sessionID, workspace string) *fleettest.Stub {
 	t.Helper()
-	f := fleettest.New(t, os.Getenv(paths.EnvHome), fleettest.Options{SessionID: sessionID})
+	f := fleettest.New(t, home, fleettest.Options{SessionID: sessionID})
 	f.SetSnapshot(ctl.State{
 		Session: ctl.Session{ID: sessionID}, Workspace: workspace, Cwd: workspace,
 	})
@@ -198,6 +255,7 @@ func chainStubWorkspace(t *testing.T, m *Manager, sessionID, workspace string) *
 // TestChainPreRun covers the command block mechanics: the jobs' wording, the
 // outcome names and the bounded sh -c run itself.
 func TestChainPreRun(t *testing.T) {
+	t.Parallel()
 	t.Run("block_wording_mirrors_jobs", func(t *testing.T) {
 		t.Parallel()
 		line := chainPreRun("echo hi", "succeeded", "hi\n", "continue")
@@ -239,7 +297,8 @@ func TestChainPreRun(t *testing.T) {
 }
 
 func TestChainCollectResponseRequiresMark(t *testing.T) {
-	m, parent := newChainFleet(t,
+	t.Parallel()
+	m, parent, _ := newChainFleet(t,
 		prompt(t, "01U1", "", "first question"),
 		assistantEntry(t, "01A1", "01U1", "old answer"))
 
@@ -250,9 +309,11 @@ func TestChainCollectResponseRequiresMark(t *testing.T) {
 }
 
 func TestCreateChain(t *testing.T) {
+	t.Parallel()
 	t.Run("refuses_unknown_and_same_sessions", func(t *testing.T) {
-		m, parent := newChainFleet(t)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		t.Parallel()
+		m, parent, home := newChainFleet(t)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		_, err := m.CreateChain(t.Context(), parent.SessionID(), "01MISSING000000000",
 			ChainParams{ChildPrompt: "go"})
@@ -268,11 +329,12 @@ func TestCreateChain(t *testing.T) {
 	})
 
 	t.Run("refuses_conflict_and_cycle", func(t *testing.T) {
-		m, parent := newChainFleet(t)
+		t.Parallel()
+		m, parent, home := newChainFleet(t)
 		parent.Broadcast(ctl.EventTurnStart, nil) // hold every chain in waiting
 		waitForRunning(t, m, parent, true)
-		mid := chainStub(t, m, "01CHILDSESSION00000B")
-		other := chainStub(t, m, "01THIRDSESSION000000C")
+		mid := chainStub(t, m, home, "01CHILDSESSION00000B")
+		other := chainStub(t, m, home, "01THIRDSESSION000000C")
 
 		first, err := m.CreateChain(t.Context(), parent.SessionID(), mid.SessionID(),
 			ChainParams{ChildPrompt: "go"})
@@ -294,7 +356,8 @@ func TestCreateChain(t *testing.T) {
 	})
 
 	t.Run("enforces_the_cap", func(t *testing.T) {
-		m, parent := newChainFleet(t)
+		t.Parallel()
+		m, parent, home := newChainFleet(t)
 		parent.Broadcast(ctl.EventTurnStart, nil)
 		waitForRunning(t, m, parent, true)
 		m.mu.Lock()
@@ -308,7 +371,7 @@ func TestCreateChain(t *testing.T) {
 		}
 		m.mu.Unlock()
 
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 		_, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
 			ChainParams{ChildPrompt: "go"})
 		assert.ErrorIs(t, err, ErrTooManyChains)
@@ -318,12 +381,15 @@ func TestCreateChain(t *testing.T) {
 // TestChainQueuedChildNaming covers the create-time labeler kick: a queued
 // child names from its start prompt at once, a stored title stands instead.
 func TestChainQueuedChildNaming(t *testing.T) {
+	t.Parallel()
 	t.Run("names_from_start_prompt", func(t *testing.T) {
 		store := newTitleMemStore()
 		bin, runs := fakeNamerBin(t)
-		home := testutil.IsolateHome(t)
+		home := testutil.IsolateDir(t)
 		m := New(Options{
 			Log:            testLogger(),
+			Discover:       discoverAt(home),
+			SavedSessions:  savedAt(home),
 			PollInterval:   testPoll,
 			BackoffBase:    testBackoff,
 			BackoffMax:     testBackoffHi,
@@ -339,7 +405,7 @@ func TestChainQueuedChildNaming(t *testing.T) {
 		parent.SetSnapshot(ctl.State{Session: ctl.Session{ID: parent.SessionID()}})
 		parent.WriteRegistry(t, os.Getpid(), time.Now())
 		waitForState(t, m, parent.SessionID(), ChildOnline)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		_, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
 			ChainParams{ChildPrompt: "fix the login flow"})
@@ -355,9 +421,11 @@ func TestChainQueuedChildNaming(t *testing.T) {
 	t.Run("stored_title_skips_namer", func(t *testing.T) {
 		store := newTitleMemStore()
 		bin, runs := fakeNamerBin(t)
-		home := testutil.IsolateHome(t)
+		home := testutil.IsolateDir(t)
 		m := New(Options{
 			Log:            testLogger(),
+			Discover:       discoverAt(home),
+			SavedSessions:  savedAt(home),
 			PollInterval:   testPoll,
 			BackoffBase:    testBackoff,
 			BackoffMax:     testBackoffHi,
@@ -374,7 +442,7 @@ func TestChainQueuedChildNaming(t *testing.T) {
 		parent.WriteRegistry(t, os.Getpid(), time.Now())
 		waitForState(t, m, parent.SessionID(), ChildOnline)
 		parent.Broadcast(ctl.EventTurnEnd, ctl.TurnEndData{Stop: "end_turn"})
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 		require.NoError(t, m.SetTitle(t.Context(), child.SessionID(), "hand picked"))
 
 		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
@@ -389,11 +457,13 @@ func TestChainQueuedChildNaming(t *testing.T) {
 }
 
 func TestChainPump(t *testing.T) {
+	t.Parallel()
 	t.Run("bare_prompt_without_final", func(t *testing.T) {
-		m, parent := newChainFleet(t,
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "recorded answer"))
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
 			ChainParams{ChildPrompt: "continue from here", PendingID: "pd1"})
@@ -408,10 +478,11 @@ func TestChainPump(t *testing.T) {
 	})
 
 	t.Run("final_prompt_hands_off_its_response", func(t *testing.T) {
-		m, parent := newChainFleet(t,
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "old answer"))
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		// the stub answers the final prompt like a served turn would: the
 		// submitted line commits under its pending id, a fresh response follows,
@@ -452,12 +523,13 @@ func TestChainPump(t *testing.T) {
 	})
 
 	t.Run("waits_out_the_parent_turn", func(t *testing.T) {
-		m, parent := newChainFleet(t,
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "recorded answer"))
 		parent.Broadcast(ctl.EventTurnStart, nil)
 		waitForRunning(t, m, parent, true)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
 			ChainParams{ChildPrompt: "continue"})
@@ -472,12 +544,13 @@ func TestChainPump(t *testing.T) {
 	})
 
 	t.Run("sequence_waits_for_the_inbound_handoff", func(t *testing.T) {
-		m, parent := newChainFleet(t,
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "recorded answer"))
 		// the mid session answers its handoff like a served turn would, so the
 		// second link has a fresh response to collect once it may run
-		mid := chainStub(t, m, "01CHILDSESSION00000B")
+		mid := chainStub(t, m, home, "01CHILDSESSION00000B")
 		mid.OnSubmit(func(p ctl.SubmitParams) {
 			mid.Broadcast(ctl.EventTurnStart, nil)
 			mid.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: ctl.Entry{
@@ -492,7 +565,7 @@ func TestChainPump(t *testing.T) {
 			}})
 			mid.Broadcast(ctl.EventTurnEnd, ctl.TurnEndData{Stop: "end_turn"})
 		})
-		third := chainStub(t, m, "01THIRDSESSION000000C")
+		third := chainStub(t, m, home, "01THIRDSESSION000000C")
 
 		parent.Broadcast(ctl.EventTurnStart, nil) // hold the first link in waiting
 		waitForRunning(t, m, parent, true)
@@ -525,10 +598,11 @@ func TestChainPump(t *testing.T) {
 	})
 
 	t.Run("waits_out_queued_prompts", func(t *testing.T) {
-		m, parent := newChainFleet(t)
+		t.Parallel()
+		m, parent, home := newChainFleet(t)
 		parent.Broadcast(ctl.EventTurnStart, nil)
 		waitForRunning(t, m, parent, true)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		// a second prompt sits queued behind the running turn, so the session
 		// still owes work even between its turns
@@ -562,10 +636,11 @@ func TestChainPump(t *testing.T) {
 	})
 
 	t.Run("canceled_before_delivery_never_submits", func(t *testing.T) {
-		m, parent := newChainFleet(t)
+		t.Parallel()
+		m, parent, home := newChainFleet(t)
 		parent.Broadcast(ctl.EventTurnStart, nil)
 		waitForRunning(t, m, parent, true)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
 			ChainParams{ChildPrompt: "continue"})
@@ -579,8 +654,9 @@ func TestChainPump(t *testing.T) {
 	})
 
 	t.Run("fails_when_the_final_turn_made_no_text", func(t *testing.T) {
-		m, parent := newChainFleet(t)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		t.Parallel()
+		m, parent, home := newChainFleet(t)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		// the final prompt lands and its turn ends without any assistant text
 		parent.OnSubmit(func(p ctl.SubmitParams) {
@@ -603,12 +679,13 @@ func TestChainPump(t *testing.T) {
 	})
 
 	t.Run("child_exit_fails_the_chain", func(t *testing.T) {
-		m, parent := newChainFleet(t,
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "recorded answer"))
 		parent.Broadcast(ctl.EventTurnStart, nil)
 		waitForRunning(t, m, parent, true)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
 			ChainParams{ChildPrompt: "continue"})
@@ -622,10 +699,11 @@ func TestChainPump(t *testing.T) {
 	})
 
 	t.Run("update_reruns_waiting_and_refuses_late", func(t *testing.T) {
-		m, parent := newChainFleet(t,
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "recorded answer"))
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
 			ChainParams{ChildPrompt: "continue"})
@@ -645,11 +723,12 @@ func TestChainPump(t *testing.T) {
 	})
 
 	t.Run("bare_prompt_waits_for_a_review_point", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		parent := chainPersistStub(t, home, "01PARENTSESSION00000A", "parent.jsonl")
 		m := startChainFleetAt(t, chainFleetConfig{store: newMemChainStore()}, home)
 		waitForState(t, m, parent.SessionID(), ChildOnline)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
 			ChainParams{ChildPrompt: "continue"})
@@ -664,10 +743,11 @@ func TestChainPump(t *testing.T) {
 	})
 
 	t.Run("final_prompt_waits_for_its_own_review", func(t *testing.T) {
-		m, parent := newChainFleet(t,
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "old answer"))
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		release := make(chan struct{})
 		parent.OnSubmit(func(p ctl.SubmitParams) {
@@ -702,6 +782,355 @@ func TestChainPump(t *testing.T) {
 	})
 }
 
+// waitForStop blocks until the listing row reports the session's last stop.
+func waitForStop(t *testing.T, m *Manager, f *fleettest.Stub, stop string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		for _, s := range m.Sessions() {
+			if s.SessionID == f.SessionID() {
+				return s.LastStop == stop
+			}
+		}
+		return false
+	}, 2*time.Second, testPoll)
+}
+
+// humanTurn replays a human-driven turn on one stub: the prompt commits, the
+// turn starts, its answer lands and the turn ends cleanly.
+func humanTurn(f *fleettest.Stub, userID, parentID, text, answerID, answerText string) {
+	f.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: ctl.Entry{
+		ID: userID, ParentID: parentID, Type: string(session.TypeMessage),
+		TS: time.Now().UnixMilli(), Data: mustJSON(session.MessageData{
+			Message: llm.Text(llm.RoleUser, text)}),
+	}})
+	f.Broadcast(ctl.EventTurnStart, nil)
+	f.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: ctl.Entry{
+		ID: answerID, ParentID: userID, Type: string(session.TypeMessage),
+		TS: time.Now().UnixMilli(), Data: mustJSON(session.MessageData{
+			Message: llm.Text(llm.RoleAssistant, answerText)}),
+	}})
+	f.Broadcast(ctl.EventTurnEnd, ctl.TurnEndData{Stop: "end_turn"})
+}
+
+// TestChainFailedTurn pins the failure rule: a failed turn is no review point,
+// the chain holds until the human drives the session through a turn that ends
+// cleanly, then hands off that turn's answer. Nothing fails and nothing behind
+// the held link advances on its own.
+func TestChainFailedTurn(t *testing.T) {
+	t.Parallel()
+	t.Run("final_turn_failure_holds", func(t *testing.T) {
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
+			prompt(t, "01U1", "", "first question"),
+			assistantEntry(t, "01A1", "01U1", "recorded answer"))
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
+
+		// the final prompt lands, its stream fails before any text: ajent
+		// records nothing for the failed call and ends the turn with the error
+		parent.OnSubmit(func(p ctl.SubmitParams) {
+			parent.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: ctl.Entry{
+				ID: "01U2", ParentID: "01A1", Type: string(session.TypeMessage),
+				TS: 101, Data: mustJSON(session.MessageData{
+					Message:  llm.Text(llm.RoleUser, p.Line),
+					QueueIDs: []string{p.PendingID}}),
+			}})
+			parent.Broadcast(ctl.EventTurnStart, nil)
+			parent.Broadcast(ctl.EventTurnEnd, ctl.TurnEndData{Stop: "unknown", Err: "provider 500"})
+		})
+
+		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
+			ChainParams{FinalPrompt: "summarize", ChildPrompt: "continue"})
+		require.NoError(t, err)
+		waitChainState(t, m, ch.ID, ChainFinal)
+
+		// the failed turn is no review point: the chain neither hands off nor
+		// fails, so the tail behind it never breaks either
+		require.Never(t, func() bool {
+			return chainStateOf(t, m, ch.ID) != ChainFinal || len(childSubmits(child)) > 0
+		}, 5*chainWindow, chainTickEvery)
+
+		humanTurn(parent, "01U3", "01U2", "try again", "01A3", "recovered answer")
+		waitChainState(t, m, ch.ID, ChainDone)
+		lines := childSubmits(child)
+		require.Len(t, lines, 1)
+		assert.Contains(t, lines[0], "recovered answer")
+		assert.NotContains(t, lines[0], "recorded answer")
+	})
+
+	t.Run("partial_failed_answer_yields", func(t *testing.T) {
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
+			prompt(t, "01U1", "", "first question"),
+			assistantEntry(t, "01A1", "01U1", "recorded answer"))
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
+
+		// the provider streamed text, then stopped with an error: the partial
+		// reply is recorded, the turn ends failed
+		parent.OnSubmit(func(p ctl.SubmitParams) {
+			parent.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: ctl.Entry{
+				ID: "01U2", ParentID: "01A1", Type: string(session.TypeMessage),
+				TS: 101, Data: mustJSON(session.MessageData{
+					Message:  llm.Text(llm.RoleUser, p.Line),
+					QueueIDs: []string{p.PendingID}}),
+			}})
+			parent.Broadcast(ctl.EventTurnStart, nil)
+			parent.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: ctl.Entry{
+				ID: "01A2", ParentID: "01U2", Type: string(session.TypeMessage),
+				TS: 102, Data: mustJSON(session.MessageData{
+					Message: llm.Text(llm.RoleAssistant, "half an answer"), Stop: llm.StopError}),
+			}})
+			parent.Broadcast(ctl.EventTurnEnd, ctl.TurnEndData{Stop: llm.StopError.String()})
+		})
+
+		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
+			ChainParams{FinalPrompt: "summarize", ChildPrompt: "continue"})
+		require.NoError(t, err)
+		waitChainState(t, m, ch.ID, ChainFinal)
+		require.Never(t, func() bool { return len(childSubmits(child)) > 0 },
+			5*chainWindow, chainTickEvery)
+
+		// the recovery turn's answer rides the line, the broken one never does
+		humanTurn(parent, "01U3", "01A2", "finish the thought", "01A3", "whole answer")
+		waitChainState(t, m, ch.ID, ChainDone)
+		lines := childSubmits(child)
+		require.Len(t, lines, 1)
+		assert.Contains(t, lines[0], "whole answer")
+		assert.NotContains(t, lines[0], "half an answer")
+	})
+
+	t.Run("second_failure_keeps_holding", func(t *testing.T) {
+		t.Parallel()
+		m, parent, home := newChainFleet(t)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
+		parent.Broadcast(ctl.EventTurnEnd, ctl.TurnEndData{Stop: "error"})
+		waitForStop(t, m, parent, "error")
+
+		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
+			ChainParams{ChildPrompt: "continue"})
+		require.NoError(t, err)
+
+		// a recovery attempt that fails again owes another turn
+		parent.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: ctl.Entry{
+			ID: "01U2", Type: string(session.TypeMessage),
+			TS: time.Now().UnixMilli(), Data: mustJSON(session.MessageData{
+				Message: llm.Text(llm.RoleUser, "try again")}),
+		}})
+		parent.Broadcast(ctl.EventTurnStart, nil)
+		parent.Broadcast(ctl.EventTurnEnd, ctl.TurnEndData{Stop: "unknown", Err: "provider 500"})
+		require.Never(t, func() bool { return len(childSubmits(child)) > 0 },
+			5*chainWindow, chainTickEvery)
+		assert.Equal(t, ChainWaiting, chainStateOf(t, m, ch.ID))
+
+		humanTurn(parent, "01U3", "01A2", "once more", "01A3", "third time")
+		waitChainState(t, m, ch.ID, ChainDone)
+		require.Len(t, childSubmits(child), 1)
+	})
+
+	t.Run("final_prompt_waits_out_a_failed_turn", func(t *testing.T) {
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
+			prompt(t, "01U1", "", "first question"),
+			assistantEntry(t, "01A1", "01U1", "recorded answer"))
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
+
+		// the parent sits at a failed turn when the chain is created
+		parent.Broadcast(ctl.EventTurnEnd, ctl.TurnEndData{Stop: "unknown", Err: "context full"})
+		waitForStop(t, m, parent, "unknown")
+		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
+			ChainParams{FinalPrompt: "summarize", ChildPrompt: "continue"})
+		require.NoError(t, err)
+
+		// the chain's own prompt waits too: it runs from a review point
+		require.Never(t, func() bool {
+			for _, req := range parent.Received() {
+				if req.Method == ctl.MethodSubmit {
+					return true
+				}
+			}
+			return false
+		}, 5*chainWindow, chainTickEvery)
+		assert.Equal(t, ChainWaiting, chainStateOf(t, m, ch.ID))
+
+		parent.OnSubmit(func(p ctl.SubmitParams) {
+			parent.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: ctl.Entry{
+				ID: "01U4", ParentID: "01A3", Type: string(session.TypeMessage),
+				TS: 101, Data: mustJSON(session.MessageData{
+					Message:  llm.Text(llm.RoleUser, p.Line),
+					QueueIDs: []string{p.PendingID}}),
+			}})
+			parent.Broadcast(ctl.EventTurnStart, nil)
+			parent.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: ctl.Entry{
+				ID: "01A4", ParentID: "01U4", Type: string(session.TypeMessage),
+				TS: 102, Data: mustJSON(session.MessageData{
+					Message: llm.Text(llm.RoleAssistant, "the summary")}),
+			}})
+			parent.Broadcast(ctl.EventTurnEnd, ctl.TurnEndData{Stop: "end_turn"})
+		})
+		humanTurn(parent, "01U3", "01A1", "unblock it", "01A3", "fixed")
+		waitChainState(t, m, ch.ID, ChainDone)
+		require.Len(t, childSubmits(child), 1)
+		assert.Contains(t, childSubmits(child)[0], "the summary")
+		assert.NotContains(t, childSubmits(child)[0], "fixed")
+	})
+
+	t.Run("tool_results_never_cut_the_answer", func(t *testing.T) {
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
+			prompt(t, "01U1", "", "first question"),
+			assistantEntry(t, "01A1", "01U1", "recorded answer"))
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
+
+		// the final turn reads a file before answering: its tool call and
+		// result land under the user role between the prompt and the answer
+		parent.OnSubmit(func(p ctl.SubmitParams) {
+			parent.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: ctl.Entry{
+				ID: "01U2", ParentID: "01A1", Type: string(session.TypeMessage),
+				TS: 101, Data: mustJSON(session.MessageData{
+					Message:  llm.Text(llm.RoleUser, p.Line),
+					QueueIDs: []string{p.PendingID}}),
+			}})
+			parent.Broadcast(ctl.EventTurnStart, nil)
+			parent.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: ctl.Entry{
+				ID: "01A2", ParentID: "01U2", Type: string(session.TypeMessage),
+				TS: 102, Data: mustJSON(session.MessageData{Message: llm.Message{
+					Role: llm.RoleAssistant, Stop: llm.StopToolUse,
+					Content: llm.BlockList{llm.ToolCallBlock{ID: "t1", Name: "read"}},
+				}}),
+			}})
+			parent.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: ctl.Entry{
+				ID: "01T2", ParentID: "01A2", Type: string(session.TypeMessage),
+				TS: 103, Data: mustJSON(session.MessageData{Message: llm.Message{
+					Role: llm.RoleUser,
+					Content: llm.BlockList{llm.ToolResultBlock{CallID: "t1",
+						Content: llm.BlockList{llm.TextBlock{Text: "file body"}}}},
+				}}),
+			}})
+			parent.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: ctl.Entry{
+				ID: "01A3", ParentID: "01T2", Type: string(session.TypeMessage),
+				TS: 104, Data: mustJSON(session.MessageData{
+					Message: llm.Text(llm.RoleAssistant, "the real answer")}),
+			}})
+			parent.Broadcast(ctl.EventTurnEnd, ctl.TurnEndData{Stop: "end_turn"})
+		})
+
+		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
+			ChainParams{FinalPrompt: "summarize", ChildPrompt: "continue"})
+		require.NoError(t, err)
+		waitChainState(t, m, ch.ID, ChainDone)
+
+		lines := childSubmits(child)
+		require.Len(t, lines, 1)
+		assert.Contains(t, lines[0], "the real answer")
+		assert.NotContains(t, lines[0], "recorded answer")
+	})
+
+	t.Run("sequence_holds_behind_a_failure", func(t *testing.T) {
+		t.Parallel()
+		m, parent, home := newChainFleet(t)
+		mid := chainStub(t, m, home, "01CHILDSESSION00000B")
+		third := chainStub(t, m, home, "01THIRDSESSION000000C")
+
+		parent.OnSubmit(func(p ctl.SubmitParams) {
+			parent.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: ctl.Entry{
+				ID: "01U1", Type: string(session.TypeMessage),
+				TS: 101, Data: mustJSON(session.MessageData{
+					Message:  llm.Text(llm.RoleUser, p.Line),
+					QueueIDs: []string{p.PendingID}}),
+			}})
+			parent.Broadcast(ctl.EventTurnStart, nil)
+			parent.Broadcast(ctl.EventTurnEnd, ctl.TurnEndData{Stop: "unknown", Err: "rate limited"})
+		})
+		mid.OnSubmit(func(p ctl.SubmitParams) {
+			mid.Broadcast(ctl.EventTurnStart, nil)
+			mid.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: ctl.Entry{
+				ID: "01M2", Type: string(session.TypeMessage),
+				TS: 201, Data: mustJSON(session.MessageData{
+					Message: llm.Text(llm.RoleUser, p.Line)}),
+			}})
+			mid.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: ctl.Entry{
+				ID: "01M3", ParentID: "01M2", Type: string(session.TypeMessage),
+				TS: 202, Data: mustJSON(session.MessageData{
+					Message: llm.Text(llm.RoleAssistant, "mid answer")}),
+			}})
+			mid.Broadcast(ctl.EventTurnEnd, ctl.TurnEndData{Stop: "end_turn"})
+		})
+
+		first, err := m.CreateChain(t.Context(), parent.SessionID(), mid.SessionID(),
+			ChainParams{FinalPrompt: "summarize", ChildPrompt: "continue"})
+		require.NoError(t, err)
+		second, err := m.CreateChain(t.Context(), mid.SessionID(), third.SessionID(),
+			ChainParams{ChildPrompt: "pick it up"})
+		require.NoError(t, err)
+		waitChainState(t, m, first.ID, ChainFinal)
+
+		// neither link lands: the first owes the parent's recovery turn, the
+		// second owes the first's delivery, nothing reads as broken
+		require.Never(t, func() bool {
+			return chainStateOf(t, m, first.ID) != ChainFinal ||
+				chainStateOf(t, m, second.ID) != ChainWaiting ||
+				len(childSubmits(mid)) > 0 || len(childSubmits(third)) > 0
+		}, 5*chainWindow, chainTickEvery)
+
+		humanTurn(parent, "01U2", "01U1", "retry", "01A2", "parent answer")
+		waitChainState(t, m, first.ID, ChainDone)
+		waitChainState(t, m, second.ID, ChainDone)
+		midLines := childSubmits(mid)
+		require.Len(t, midLines, 1)
+		assert.Contains(t, midLines[0], "parent answer")
+		require.Len(t, childSubmits(third), 1)
+	})
+
+	t.Run("digest_names_the_hold", func(t *testing.T) {
+		t.Parallel()
+		m, parent, home := newChainFleet(t)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
+		parent.Broadcast(ctl.EventTurnEnd, ctl.TurnEndData{Stop: "error"})
+		waitForStop(t, m, parent, "error")
+
+		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
+			ChainParams{FinalPrompt: "summarize", ChildPrompt: "continue"})
+		require.NoError(t, err)
+
+		// both feeds name the wait on the parent alone: the row reads as a
+		// failed turn to review, its outbound link as held behind that turn
+		parentRow := func() Attention {
+			for _, row := range m.Attention() {
+				if row.SessionID == parent.SessionID() {
+					return row
+				}
+			}
+			return Attention{}
+		}
+		require.Eventually(t, func() bool { return parentRow().ChainHold }, 2*time.Second, testPoll)
+		row := parentRow()
+		assert.Equal(t, AttentionNeedsReview, row.Kind)
+		assert.Equal(t, "turn failed", row.Reason)
+		assert.Equal(t, ch.ID, row.DeliveringID)
+		assert.True(t, row.ChainHold)
+		require.Eventually(t, func() bool {
+			for _, st := range m.Sessions() {
+				if st.SessionID == parent.SessionID() {
+					return st.ChainHold
+				}
+			}
+			return false
+		}, 2*time.Second, testPoll)
+		for _, st := range m.Sessions() {
+			if st.SessionID == child.SessionID() {
+				assert.False(t, st.ChainHold) // the child merely waits on the link
+			}
+		}
+
+		parent.OnSubmit(func(p ctl.SubmitParams) {
+			parent.Broadcast(ctl.EventTurnStart, nil)
+		})
+		humanTurn(parent, "01U2", "", "retry", "01A2", "fixed")
+		waitChainState(t, m, ch.ID, ChainFinal)
+		// the chain's own turn runs now, and a running turn is no failed one
+		assert.False(t, parentRow().ChainHold)
+	})
+}
+
 // TestChainSequence pins the ordering contract across stacked links: a link
 // fires only after the link behind it delivered, and a link that dies without
 // delivering breaks the tail instead of letting it read the shared session as
@@ -710,13 +1139,15 @@ func TestChainPump(t *testing.T) {
 // output rides ahead of the child line in the jobs' pre-run format, run in
 // the child's workspace, and a failed command still delivers.
 func TestChainCommandContext(t *testing.T) {
+	t.Parallel()
 	t.Run("output_rides_the_bare_line", func(t *testing.T) {
-		m, parent := newChainFleet(t,
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "recorded answer"))
 		ws := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(ws, "marker.txt"), []byte("spot me"), 0o600))
-		child := chainStubWorkspace(t, m, "01CHILDSESSION00000B", ws)
+		child := chainStubWorkspace(t, m, home, "01CHILDSESSION00000B", ws)
 
 		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
 			ChainParams{ChildPrompt: "continue from here", PendingID: "pd1", Command: "cat marker.txt"})
@@ -731,10 +1162,11 @@ func TestChainCommandContext(t *testing.T) {
 	})
 
 	t.Run("failed_command_still_delivers", func(t *testing.T) {
-		m, parent := newChainFleet(t,
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "recorded answer"))
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
 			ChainParams{ChildPrompt: "carry on", Command: "exit 3"})
@@ -750,10 +1182,11 @@ func TestChainCommandContext(t *testing.T) {
 	})
 
 	t.Run("block_rides_ahead_of_the_handoff", func(t *testing.T) {
-		m, parent := newChainFleet(t,
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "recorded answer"))
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		parent.OnSubmit(func(p ctl.SubmitParams) {
 			parent.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: ctl.Entry{
@@ -787,12 +1220,13 @@ func TestChainCommandContext(t *testing.T) {
 	})
 
 	t.Run("edit_swaps_the_command", func(t *testing.T) {
-		m, parent := newChainFleet(t,
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "recorded answer"))
 		parent.Broadcast(ctl.EventTurnStart, nil) // hold the chain in waiting
 		waitForRunning(t, m, parent, true)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
 			ChainParams{ChildPrompt: "go", Command: "echo first"})
@@ -813,8 +1247,9 @@ func TestChainCommandContext(t *testing.T) {
 	})
 
 	t.Run("rejects_an_oversize_command", func(t *testing.T) {
-		m, parent := newChainFleet(t)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		t.Parallel()
+		m, parent, home := newChainFleet(t)
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 		_, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
 			ChainParams{ChildPrompt: "go", Command: strings.Repeat("x", chainCommandMax+1)})
 		assert.ErrorIs(t, err, ErrChainInvalid)
@@ -822,12 +1257,14 @@ func TestChainCommandContext(t *testing.T) {
 }
 
 func TestChainSequence(t *testing.T) {
+	t.Parallel()
 	t.Run("upstream_child_exit_breaks_the_tail", func(t *testing.T) {
-		m, parent := newChainFleet(t)
+		t.Parallel()
+		m, parent, home := newChainFleet(t)
 		parent.Broadcast(ctl.EventTurnStart, nil) // the root is still working
 		waitForRunning(t, m, parent, true)
-		mid := chainStub(t, m, "01CHILDSESSION00000B")
-		third := chainStub(t, m, "01THIRDSESSION000000C")
+		mid := chainStub(t, m, home, "01CHILDSESSION00000B")
+		third := chainStub(t, m, home, "01THIRDSESSION000000C")
 
 		first, err := m.CreateChain(t.Context(), parent.SessionID(), mid.SessionID(),
 			ChainParams{ChildPrompt: "continue"})
@@ -853,11 +1290,12 @@ func TestChainSequence(t *testing.T) {
 	})
 
 	t.Run("upstream_cancel_breaks_the_tail", func(t *testing.T) {
-		m, parent := newChainFleet(t)
+		t.Parallel()
+		m, parent, home := newChainFleet(t)
 		parent.Broadcast(ctl.EventTurnStart, nil)
 		waitForRunning(t, m, parent, true)
-		mid := chainStub(t, m, "01CHILDSESSION00000B")
-		third := chainStub(t, m, "01THIRDSESSION000000C")
+		mid := chainStub(t, m, home, "01CHILDSESSION00000B")
+		third := chainStub(t, m, home, "01THIRDSESSION000000C")
 
 		first, err := m.CreateChain(t.Context(), parent.SessionID(), mid.SessionID(),
 			ChainParams{ChildPrompt: "continue"})
@@ -876,12 +1314,13 @@ func TestChainSequence(t *testing.T) {
 	})
 
 	t.Run("cascades_through_every_stacked_link", func(t *testing.T) {
-		m, parent := newChainFleet(t)
+		t.Parallel()
+		m, parent, home := newChainFleet(t)
 		parent.Broadcast(ctl.EventTurnStart, nil) // the root never finishes
 		waitForRunning(t, m, parent, true)
-		mid := chainStub(t, m, "01CHILDSESSION00000B")
-		third := chainStub(t, m, "01THIRDSESSION000000C")
-		fourth := chainStub(t, m, "01FOURTHSESSION00000D")
+		mid := chainStub(t, m, home, "01CHILDSESSION00000B")
+		third := chainStub(t, m, home, "01THIRDSESSION000000C")
+		fourth := chainStub(t, m, home, "01FOURTHSESSION00000D")
 
 		first, err := m.CreateChain(t.Context(), parent.SessionID(), mid.SessionID(),
 			ChainParams{ChildPrompt: "continue"})
@@ -902,10 +1341,11 @@ func TestChainSequence(t *testing.T) {
 }
 
 func TestChainDigestFold(t *testing.T) {
-	m, parent := newChainFleet(t)
+	t.Parallel()
+	m, parent, home := newChainFleet(t)
 	parent.Broadcast(ctl.EventTurnStart, nil)
 	waitForRunning(t, m, parent, true)
-	child := chainStub(t, m, "01CHILDSESSION00000B")
+	child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 	ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
 		ChainParams{FinalPrompt: "wrap up", ChildPrompt: "continue"})
@@ -997,6 +1437,17 @@ func TestChainFoldUnit(t *testing.T) {
 		assert.Equal(t, "01C", parent.DeliveringTo)
 	})
 
+	t.Run("held_fold_marks_only_the_parent", func(t *testing.T) {
+		t.Parallel()
+		parent := Attention{digestFacts: digestFacts{SessionID: "01P"}, Kind: AttentionNeedsReview}
+		foldChainFacts(&parent.digestFacts, chainFold{outbound: "01C", outboundID: "chn_1", held: true})
+		assert.Equal(t, "01C", parent.DeliveringTo)
+		assert.True(t, parent.ChainHold)
+		child := Attention{digestFacts: digestFacts{SessionID: "01C"}, Kind: AttentionAwaiting}
+		foldChainFacts(&child.digestFacts, chainFold{inbound: "01P", inboundID: "chn_1"})
+		assert.False(t, child.ChainHold)
+	})
+
 	t.Run("dual_role_folds_stack", func(t *testing.T) {
 		t.Parallel()
 		row := Attention{digestFacts: digestFacts{SessionID: "01M"}, Kind: AttentionAwaiting}
@@ -1076,6 +1527,8 @@ func startChainFleetAt(t *testing.T, cfg chainFleetConfig, home string) *Manager
 	}
 	m := New(Options{
 		Log:            testLogger(),
+		Discover:       discoverAt(home),
+		SavedSessions:  savedAt(home),
 		PollInterval:   testPoll,
 		BackoffBase:    testBackoff,
 		BackoffMax:     testBackoffHi,
@@ -1121,8 +1574,10 @@ func chainPersistStub(t *testing.T, home, sessionID, transcript string,
 }
 
 func TestChainPersistence(t *testing.T) {
+	t.Parallel()
 	t.Run("waiting_chain_survives_restart_and_delivers", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		store := newMemChainStore()
 		parent := chainPersistStub(t, home, "01PARENTSESSION00000A", "parent.jsonl",
 			prompt(t, "01U1", "", "first question"),
@@ -1155,7 +1610,8 @@ func TestChainPersistence(t *testing.T) {
 	})
 
 	t.Run("final_chain_restart_collects_by_entry_id", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		store := newMemChainStore()
 		parent := chainPersistStub(t, home, "01PARENTSESSION00000A", "parent.jsonl",
 			prompt(t, "01U1", "", "first question"),
@@ -1192,8 +1648,70 @@ func TestChainPersistence(t *testing.T) {
 		assert.NotContains(t, lines[0], "old answer")
 	})
 
+	t.Run("restored_final_holds_on_a_recorded_failure", func(t *testing.T) {
+		t.Parallel()
+		home := testutil.IsolateDir(t)
+		store := newMemChainStore()
+		parent := chainPersistStub(t, home, "01PARENTSESSION00000A", "parent.jsonl",
+			prompt(t, "01U1", "", "first question"),
+			assistantEntry(t, "01A1", "01U1", "recorded answer"))
+		child := chainPersistStub(t, home, "01CHILDSESSION00000B", "child.jsonl")
+
+		m1 := startChainFleetAt(t, chainFleetConfig{store: store, grace: 250 * time.Millisecond}, home)
+		waitForState(t, m1, parent.SessionID(), ChildOnline)
+		parent.OnSubmit(func(p ctl.SubmitParams) {
+			// the final prompt lands and its turn fails with a partial answer
+			parent.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: ctl.Entry{
+				ID: "01B1", ParentID: "01A1", Type: string(session.TypeMessage),
+				TS: 101, Data: mustJSON(session.MessageData{
+					Message:  llm.Text(llm.RoleUser, p.Line),
+					QueueIDs: []string{p.PendingID}}),
+			}})
+			parent.Broadcast(ctl.EventTurnStart, nil)
+			parent.Broadcast(ctl.EventTurnEnd, ctl.TurnEndData{Stop: "unknown", Err: "provider 500"})
+		})
+		ch, err := m1.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
+			ChainParams{FinalPrompt: "summarize", ChildPrompt: "continue", PendingID: "pd1"})
+		require.NoError(t, err)
+		waitChainState(t, m1, ch.ID, ChainFinal)
+		m1.Stop()
+
+		// the failure left its trace in the recording: the prompt landed, the
+		// partial reply stopped with an error
+		parent.WriteTranscript(t,
+			prompt(t, "01U1", "", "first question"),
+			assistantEntry(t, "01A1", "01U1", "recorded answer"),
+			finalPromptEntry(t, "01B1", "01A1", ch.ID, "summarize"),
+			failedEntry(t, "01B2", "01B1", "half an answer"))
+
+		m2 := startChainFleetAt(t, chainFleetConfig{store: store, grace: 250 * time.Millisecond}, home)
+		waitForState(t, m2, parent.SessionID(), ChildOnline)
+		waitForState(t, m2, child.SessionID(), ChildOnline)
+
+		// the restored chain reads the recorded failure and holds: the prompt
+		// never re-runs, the partial reply never hands off
+		require.Never(t, func() bool {
+			return chainStateOf(t, m2, ch.ID) != ChainFinal || len(childSubmits(child)) > 0
+		}, 5*chainWindow, chainTickEvery)
+		submits := 0
+		for _, req := range parent.Received() {
+			if req.Method == ctl.MethodSubmit {
+				submits++
+			}
+		}
+		assert.Equal(t, 1, submits)
+
+		humanTurn(parent, "01B3", "01B2", "finish it", "01B4", "whole answer")
+		waitChainState(t, m2, ch.ID, ChainDone)
+		lines := childSubmits(child)
+		require.Len(t, lines, 1)
+		assert.Contains(t, lines[0], "whole answer")
+		assert.NotContains(t, lines[0], "half an answer")
+	})
+
 	t.Run("persisted_mark_resumes_the_final", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		store := newMemChainStore()
 		parent := chainPersistStub(t, home, "01PARENTSESSION00000A", "parent.jsonl",
 			prompt(t, "01U1", "", "first question"),
@@ -1251,7 +1769,8 @@ func TestChainPersistence(t *testing.T) {
 	})
 
 	t.Run("restored_waiting_resumes_a_landed_final_submit", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		store := newMemChainStore()
 		parent := chainPersistStub(t, home, "01PARENTSESSION00000A", "parent.jsonl")
 		child := chainPersistStub(t, home, "01CHILDSESSION00000B", "child.jsonl")
@@ -1293,7 +1812,8 @@ func TestChainPersistence(t *testing.T) {
 	})
 
 	t.Run("restored_handoff_rebuilds_from_the_final_entry", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		store := newMemChainStore()
 		parent := chainPersistStub(t, home, "01PARENTSESSION00000A", "parent.jsonl")
 		child := chainPersistStub(t, home, "01CHILDSESSION00000B", "child.jsonl")
@@ -1328,7 +1848,8 @@ func TestChainPersistence(t *testing.T) {
 	})
 
 	t.Run("restored_delivering_closes_done_when_the_child_holds_the_line", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		store := newMemChainStore()
 		parent := chainPersistStub(t, home, "01PARENTSESSION00000A", "parent.jsonl",
 			assistantEntry(t, "01A1", "", "recorded answer"))
@@ -1359,11 +1880,12 @@ func TestChainPersistence(t *testing.T) {
 	})
 
 	t.Run("final_hands_off_without_parent", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		store := newMemChainStore()
 		// the final turn ran and ended while the service was down, then the
 		// parent left discovery: its recording still carries the answer
-		writeSavedSession(t, "01PARENTSESSION00000A",
+		writeSavedSession(t, home, "01PARENTSESSION00000A",
 			finalPromptEntry(t, "01B1", "", "chn_gone", "summarize"),
 			assistantEntry(t, "01B2", "01B1", "fresh answer"))
 		now := time.Now().UnixMilli()
@@ -1376,7 +1898,7 @@ func TestChainPersistence(t *testing.T) {
 		// a long grace proves the recorded answer releases the chain without
 		// waiting out adoption for a parent that already left
 		m := startChainFleetAt(t, chainFleetConfig{store: store, grace: time.Hour}, home)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 		waitChainState(t, m, "chn_gone", ChainDone)
 
 		lines := childSubmits(child)
@@ -1385,11 +1907,12 @@ func TestChainPersistence(t *testing.T) {
 	})
 
 	t.Run("delivering_closes_done_without_child", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		store := newMemChainStore()
 		// the delivery landed before the child left, so its recording closes
 		// the chain instead of a missing actor failing it
-		writeSavedSession(t, "01CHILDSESSION00000B",
+		writeSavedSession(t, home, "01CHILDSESSION00000B",
 			queuedEntry(t, "01UC", "", "pd1", "delivered line"))
 		now := time.Now().UnixMilli()
 		store.putRowOf(Chain{
@@ -1403,11 +1926,12 @@ func TestChainPersistence(t *testing.T) {
 	})
 
 	t.Run("bare_starts_without_parent", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		store := newMemChainStore()
 		// the parent finished its own work and left: the bare child prompt
 		// needs nothing from it, so the chain starts instead of failing
-		writeSavedSession(t, "01PARENTSESSION00000A",
+		writeSavedSession(t, home, "01PARENTSESSION00000A",
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "recorded answer"))
 		now := time.Now().UnixMilli()
@@ -1418,7 +1942,7 @@ func TestChainPersistence(t *testing.T) {
 		})
 
 		m := startChainFleetAt(t, chainFleetConfig{store: store, grace: 250 * time.Millisecond}, home)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 		waitChainState(t, m, "chn_gone", ChainDone)
 
 		lines := childSubmits(child)
@@ -1427,11 +1951,12 @@ func TestChainPersistence(t *testing.T) {
 	})
 
 	t.Run("bare_without_recorded_work_fails", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		store := newMemChainStore()
 		// a parent that never recorded a turn leaves the sequence without a
 		// predecessor, so the bare chain still fails
-		writeSavedSession(t, "01PARENTSESSION00000A")
+		writeSavedSession(t, home, "01PARENTSESSION00000A")
 		now := time.Now().UnixMilli()
 		store.putRowOf(Chain{
 			ID: "chn_gone", ParentID: "01PARENTSESSION00000A", ChildID: "01CHILDSESSION00000B",
@@ -1446,11 +1971,13 @@ func TestChainPersistence(t *testing.T) {
 }
 
 func TestChainPolicies(t *testing.T) {
+	t.Parallel()
 	t.Run("tool_barrier_holds_the_handoff", func(t *testing.T) {
-		m, parent := newChainFleet(t,
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "old answer"))
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		// the final prompt's turn pauses unfinished behind an open tool
 		// barrier: the turn ends, the dialog stays open on its human
@@ -1495,7 +2022,8 @@ func TestChainPolicies(t *testing.T) {
 	})
 
 	t.Run("held_seat_retries_indefinitely", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		parent := chainPersistStub(t, home, "01PARENTSESSION00000A", "parent.jsonl",
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "recorded answer"))
@@ -1525,7 +2053,8 @@ func TestChainPolicies(t *testing.T) {
 	})
 
 	t.Run("missing_child_fails_after_the_adoption_grace", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		store := newMemChainStore()
 		parent := chainPersistStub(t, home, "01PARENTSESSION00000A", "parent.jsonl",
 			prompt(t, "01U1", "", "first question"),
@@ -1557,7 +2086,8 @@ func TestChainPolicies(t *testing.T) {
 	})
 
 	t.Run("broken_upstream_row_fails_the_tail_on_restore", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		store := newMemChainStore()
 		parent := chainPersistStub(t, home, "01PARENTSESSION00000A", "parent.jsonl")
 		mid := chainPersistStub(t, home, "01CHILDSESSION00000B", "mid.jsonl")
@@ -1605,10 +2135,10 @@ func submitParams(f *fleettest.Stub) []ctl.SubmitParams {
 
 // writeSavedSession records one transcript through ajent's own session store
 // under the isolated home, so savedKnown and SavedEntries find it.
-func writeSavedSession(t *testing.T, sessionID string, entries ...session.Entry) {
+func writeSavedSession(t *testing.T, home, sessionID string, entries ...session.Entry) {
 	t.Helper()
-	store, err := session.NewStore()
-	require.NoError(t, err)
+	// the test's own home: an unpinned env would leak into the real one
+	store := session.StoreAt(filepath.Join(home, "sessions"))
 	dir, err := store.Dir(t.TempDir())
 	require.NoError(t, err)
 	var buf []byte
@@ -1626,9 +2156,10 @@ func writeSavedSession(t *testing.T, sessionID string, entries ...session.Entry)
 }
 
 func TestChainStopWithRestoredPump(t *testing.T) {
+	t.Parallel()
 	// production starts the fleet on a context nothing ever cancels, so a
 	// restored chain pump must ride the manager context and wind down on Stop
-	home := testutil.IsolateHome(t)
+	home := testutil.IsolateDir(t)
 	store := newMemChainStore()
 	parent := chainPersistStub(t, home, "01PARENTSESSION00000A", "parent.jsonl",
 		prompt(t, "01U1", "", "first question"))
@@ -1636,9 +2167,10 @@ func TestChainStopWithRestoredPump(t *testing.T) {
 
 	mk := func() *Manager {
 		return New(Options{
-			Log: testLogger(), PollInterval: testPoll, BackoffBase: testBackoff,
-			BackoffMax: testBackoffHi, ParkIdleWindow: chainWindow,
-			ChainPoll: chainTickEvery, ChainStore: store, ChainGrace: time.Hour,
+			Log: testLogger(), Discover: discoverAt(home), PollInterval: testPoll,
+			BackoffBase: testBackoff, BackoffMax: testBackoffHi,
+			ParkIdleWindow: chainWindow,
+			ChainPoll:      chainTickEvery, ChainStore: store, ChainGrace: time.Hour,
 		})
 	}
 	m1 := mk()
@@ -1672,8 +2204,10 @@ func TestChainStopWithRestoredPump(t *testing.T) {
 }
 
 func TestChainStopParentAcrossRestart(t *testing.T) {
+	t.Parallel()
 	t.Run("restored_stop_fires_without_siblings", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		store := newMemChainStore()
 		parent := chainPersistStub(t, home, "01PARENTSESSION00000A", "parent.jsonl",
 			prompt(t, "01U1", "", "first question"),
@@ -1702,7 +2236,8 @@ func TestChainStopParentAcrossRestart(t *testing.T) {
 	})
 
 	t.Run("delivered_stop_survives_the_restart", func(t *testing.T) {
-		home := testutil.IsolateHome(t)
+		t.Parallel()
+		home := testutil.IsolateDir(t)
 		store := newMemChainStore()
 		parent := chainPersistStub(t, home, "01PARENTSESSION00000A", "parent.jsonl",
 			prompt(t, "01U1", "", "first question"),
@@ -1763,12 +2298,13 @@ func TestChainStopParentAcrossRestart(t *testing.T) {
 }
 
 func TestChainFinalPromptGate(t *testing.T) {
-	m, parent := newChainFleet(t,
+	t.Parallel()
+	m, parent, home := newChainFleet(t,
 		prompt(t, "01U1", "", "first question"),
 		assistantEntry(t, "01A1", "01U1", "recorded answer"))
 	parent.Broadcast(ctl.EventTurnStart, nil)
 	waitForRunning(t, m, parent, true)
-	child := chainStub(t, m, "01CHILDSESSION00000B")
+	child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 	// a held parent holds the final prompt itself, not just the handoff
 	ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
@@ -1806,15 +2342,17 @@ func TestChainFinalPromptGate(t *testing.T) {
 }
 
 func TestChainDeliveringGates(t *testing.T) {
+	t.Parallel()
 	t.Run("sibling_activity_never_holds_the_delivery", func(t *testing.T) {
-		m, parent := newChainFleet(t,
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "recorded answer"))
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 		// a sibling mid-turn shares the parent's provider, but chains gate on
 		// their own endpoints only: the delivery proceeds while the sibling
 		// keeps working, unlike the park queue's provider-wide gate
-		sibling := chainStub(t, m, "01SIBLINGSESSION00000C")
+		sibling := chainStub(t, m, home, "01SIBLINGSESSION00000C")
 		sibling.Broadcast(ctl.EventTurnStart, nil)
 		waitForRunning(t, m, sibling, true)
 
@@ -1830,17 +2368,18 @@ func TestChainDeliveringGates(t *testing.T) {
 	})
 
 	t.Run("parallel_chains_deliver_independently", func(t *testing.T) {
+		t.Parallel()
 		// two chains sharing one provider deliver as soon as their own child
 		// is free: session-based gates never serialize across chains
-		m, parent := newChainFleet(t,
+		m, parent, home := newChainFleet(t,
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "answer a"))
-		other := chainStub(t, m, "01SIBLINGSESSION00000C",
+		other := chainStub(t, m, home, "01SIBLINGSESSION00000C",
 			prompt(t, "02U1", "", "question b"),
 			assistantEntry(t, "02A1", "02U1", "answer b"))
 		other.Broadcast(ctl.EventTurnEnd, ctl.TurnEndData{Stop: "end_turn"})
-		childA := chainStub(t, m, "01CHILDSESSION00000B")
-		childB := chainStub(t, m, "01THIRDSESSION000000C")
+		childA := chainStub(t, m, home, "01CHILDSESSION00000B")
+		childB := chainStub(t, m, home, "01THIRDSESSION000000C")
 
 		chA, err := m.CreateChain(t.Context(), parent.SessionID(), childA.SessionID(),
 			ChainParams{ChildPrompt: "go a"})
@@ -1871,11 +2410,12 @@ func parentSubmitLines(f *fleettest.Stub) []string {
 }
 
 func TestChainSiblingSerialization(t *testing.T) {
+	t.Parallel()
 	// two chains sharing one parent run their final prompts one turn at a
 	// time, so answers never cross between them
-	m, parent := newChainFleet(t)
-	mid := chainStub(t, m, "01CHILDSESSION00000B")
-	other := chainStub(t, m, "01THIRDSESSION000000C")
+	m, parent, home := newChainFleet(t)
+	mid := chainStub(t, m, home, "01CHILDSESSION00000B")
+	other := chainStub(t, m, home, "01THIRDSESSION000000C")
 
 	seq := 0
 	parent.OnSubmit(func(p ctl.SubmitParams) {
@@ -1920,10 +2460,11 @@ func TestChainSiblingSerialization(t *testing.T) {
 }
 
 func TestChainParentExitHandsOffFromTranscript(t *testing.T) {
-	m, parent := newChainFleet(t,
+	t.Parallel()
+	m, parent, home := newChainFleet(t,
 		prompt(t, "01U1", "", "first question"),
 		assistantEntry(t, "01A1", "01U1", "old answer"))
-	child := chainStub(t, m, "01CHILDSESSION00000B")
+	child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 	parent.OnSubmit(func(p ctl.SubmitParams) {
 		parent.Broadcast(ctl.EventTurnStart, nil) // the turn never ends live
@@ -1935,7 +2476,7 @@ func TestChainParentExitHandsOffFromTranscript(t *testing.T) {
 
 	// ajent recorded the session before the instance left: the final exchange
 	// lands there under the chain's pending id
-	writeSavedSession(t, parent.SessionID(),
+	writeSavedSession(t, home, parent.SessionID(),
 		prompt(t, "01U1", "", "first question"),
 		assistantEntry(t, "01A1", "01U1", "old answer"),
 		finalPromptEntry(t, "01B1", "01A1", ch.ID, "summarize"),
@@ -1954,10 +2495,11 @@ func TestChainParentExitHandsOffFromTranscript(t *testing.T) {
 }
 
 func TestChainUpdateInFinalKeepsProgress(t *testing.T) {
-	m, parent := newChainFleet(t,
+	t.Parallel()
+	m, parent, home := newChainFleet(t,
 		prompt(t, "01U1", "", "first question"),
 		assistantEntry(t, "01A1", "01U1", "old answer"))
-	child := chainStub(t, m, "01CHILDSESSION00000B")
+	child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 	parent.OnSubmit(func(p ctl.SubmitParams) {
 		parent.Broadcast(ctl.EventTurnStart, nil) // hold the final turn open
@@ -2002,10 +2544,11 @@ func TestChainUpdateInFinalKeepsProgress(t *testing.T) {
 }
 
 func TestChainHardRefusalFails(t *testing.T) {
-	m, parent := newChainFleet(t,
+	t.Parallel()
+	m, parent, home := newChainFleet(t,
 		prompt(t, "01U1", "", "first question"),
 		assistantEntry(t, "01A1", "01U1", "recorded answer"))
-	child := chainStub(t, m, "01CHILDSESSION00000B")
+	child := chainStub(t, m, home, "01CHILDSESSION00000B")
 	child.Refuse(ctl.MethodSubmit, ctl.CodeBadRequest, "prompt is malformed")
 
 	_, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
@@ -2029,11 +2572,13 @@ func TestChainHardRefusalFails(t *testing.T) {
 // inbound link quietly while neighbors re-arm, and a refused stop leaves the
 // chain exactly as it stood.
 func TestChainStopPolicy(t *testing.T) {
+	t.Parallel()
 	t.Run("stopped_parent_never_delivers", func(t *testing.T) {
-		m, parent := newChainFleet(t)
+		t.Parallel()
+		m, parent, home := newChainFleet(t)
 		parent.Broadcast(ctl.EventTurnStart, nil)
 		waitForRunning(t, m, parent, true)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
 			ChainParams{ChildPrompt: "continue"})
@@ -2054,11 +2599,12 @@ func TestChainStopPolicy(t *testing.T) {
 	})
 
 	t.Run("stopped_mid_breaks_the_tail", func(t *testing.T) {
-		m, parent := newChainFleet(t)
+		t.Parallel()
+		m, parent, home := newChainFleet(t)
 		parent.Broadcast(ctl.EventTurnStart, nil)
 		waitForRunning(t, m, parent, true)
-		mid := chainStub(t, m, "01CHILDSESSION00000B")
-		third := chainStub(t, m, "01THIRDSESSION000000C")
+		mid := chainStub(t, m, home, "01CHILDSESSION00000B")
+		third := chainStub(t, m, home, "01THIRDSESSION000000C")
 
 		first, err := m.CreateChain(t.Context(), parent.SessionID(), mid.SessionID(),
 			ChainParams{ChildPrompt: "continue"})
@@ -2085,10 +2631,11 @@ func TestChainStopPolicy(t *testing.T) {
 	})
 
 	t.Run("stopped_leaf_lands_canceled", func(t *testing.T) {
-		m, parent := newChainFleet(t)
+		t.Parallel()
+		m, parent, home := newChainFleet(t)
 		parent.Broadcast(ctl.EventTurnStart, nil) // hold the delivery
 		waitForRunning(t, m, parent, true)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 		child.OnSubmit(func(p ctl.SubmitParams) {
 			if p.Line == stopLine {
 				child.Exit("stopped")
@@ -2109,16 +2656,17 @@ func TestChainStopPolicy(t *testing.T) {
 	})
 
 	t.Run("stopped_leaf_spares_the_sibling", func(t *testing.T) {
-		m, parent := newChainFleet(t)
+		t.Parallel()
+		m, parent, home := newChainFleet(t)
 		parent.Broadcast(ctl.EventTurnStart, nil) // hold both deliveries
 		waitForRunning(t, m, parent, true)
-		leaf := chainStub(t, m, "01CHILDSESSION00000B")
+		leaf := chainStub(t, m, home, "01CHILDSESSION00000B")
 		leaf.OnSubmit(func(p ctl.SubmitParams) {
 			if p.Line == stopLine {
 				leaf.Exit("stopped")
 			}
 		})
-		other := chainStub(t, m, "01THIRDSESSION000000C")
+		other := chainStub(t, m, home, "01THIRDSESSION000000C")
 
 		first, err := m.CreateChain(t.Context(), parent.SessionID(), leaf.SessionID(),
 			ChainParams{ChildPrompt: "continue"})
@@ -2143,10 +2691,11 @@ func TestChainStopPolicy(t *testing.T) {
 	})
 
 	t.Run("refused_stop_leaves_the_chain_armed", func(t *testing.T) {
-		m, parent := newChainFleet(t)
+		t.Parallel()
+		m, parent, home := newChainFleet(t)
 		parent.Broadcast(ctl.EventTurnStart, nil)
 		waitForRunning(t, m, parent, true)
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
 			ChainParams{ChildPrompt: "continue"})
@@ -2180,8 +2729,10 @@ func stopAttempts(f *fleettest.Stub) int {
 }
 
 func TestChainStopParentAfterDelivery(t *testing.T) {
+	t.Parallel()
 	t.Run("stops_the_parent_once_delivered", func(t *testing.T) {
-		m, parent := newChainFleet(t,
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "recorded answer"))
 		parent.OnSubmit(func(p ctl.SubmitParams) {
@@ -2189,7 +2740,7 @@ func TestChainStopParentAfterDelivery(t *testing.T) {
 				parent.Exit("stopped")
 			}
 		})
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
 			ChainParams{ChildPrompt: "continue", StopParent: true})
@@ -2202,7 +2753,8 @@ func TestChainStopParentAfterDelivery(t *testing.T) {
 	})
 
 	t.Run("waits_out_sibling_chains", func(t *testing.T) {
-		m, parent := newChainFleet(t,
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "old answer"))
 		seq := 0
@@ -2228,8 +2780,8 @@ func TestChainStopParentAfterDelivery(t *testing.T) {
 			}})
 			parent.Broadcast(ctl.EventTurnEnd, ctl.TurnEndData{Stop: "end_turn"})
 		})
-		childA := chainStub(t, m, "01CHILDSESSION00000B")
-		childB := chainStub(t, m, "01THIRDSESSION000000C")
+		childA := chainStub(t, m, home, "01CHILDSESSION00000B")
+		childB := chainStub(t, m, home, "01THIRDSESSION000000C")
 		childB.Broadcast(ctl.EventTurnStart, nil) // hold the sibling's delivery
 		waitForRunning(t, m, childB, true)
 
@@ -2262,7 +2814,8 @@ func TestChainStopParentAfterDelivery(t *testing.T) {
 	})
 
 	t.Run("canceled_sibling_releases_the_stop", func(t *testing.T) {
-		m, parent := newChainFleet(t,
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "old answer"))
 		seq := 0
@@ -2288,8 +2841,8 @@ func TestChainStopParentAfterDelivery(t *testing.T) {
 			}})
 			parent.Broadcast(ctl.EventTurnEnd, ctl.TurnEndData{Stop: "end_turn"})
 		})
-		childA := chainStub(t, m, "01CHILDSESSION00000B")
-		childB := chainStub(t, m, "01THIRDSESSION000000C")
+		childA := chainStub(t, m, home, "01CHILDSESSION00000B")
+		childB := chainStub(t, m, home, "01THIRDSESSION000000C")
 		childB.Broadcast(ctl.EventTurnStart, nil) // hold the sibling's delivery
 		waitForRunning(t, m, childB, true)
 
@@ -2318,15 +2871,16 @@ func TestChainStopParentAfterDelivery(t *testing.T) {
 	})
 
 	t.Run("broken_upstream_link_releases_the_stop", func(t *testing.T) {
-		m, parent := newChainFleet(t,
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "old answer"))
-		child := chainStub(t, m, "01CHILDSESSION00000B",
+		child := chainStub(t, m, home, "01CHILDSESSION00000B",
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "old answer"))
 		child.Broadcast(ctl.EventTurnEnd, ctl.TurnEndData{Stop: "end_turn"}) // a review point
-		deep := chainStub(t, m, "01THIRDSESSION000000C")
-		tail := chainStub(t, m, "01FOURTHSESSION00000D")
+		deep := chainStub(t, m, home, "01THIRDSESSION000000C")
+		tail := chainStub(t, m, home, "01FOURTHSESSION00000D")
 		child.OnSubmit(func(p ctl.SubmitParams) {
 			if p.Line == stopLine {
 				child.Exit("stopped")
@@ -2360,7 +2914,8 @@ func TestChainStopParentAfterDelivery(t *testing.T) {
 	})
 
 	t.Run("retries_a_transient_refusal", func(t *testing.T) {
-		m, parent := newChainFleet(t,
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "recorded answer"))
 		// a dialog holding input or a full queue refuses the stop twice, then clears
@@ -2375,7 +2930,7 @@ func TestChainStopParentAfterDelivery(t *testing.T) {
 				parent.Exit("stopped")
 			}
 		})
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
 			ChainParams{ChildPrompt: "continue", StopParent: true})
@@ -2388,11 +2943,12 @@ func TestChainStopParentAfterDelivery(t *testing.T) {
 	})
 
 	t.Run("gives_up_after_the_retry_bound", func(t *testing.T) {
-		m, parent := newChainFleet(t,
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "recorded answer"))
 		parent.Refuse(ctl.MethodSubmit, ctl.CodeBusy, "prompt queue full")
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
 			ChainParams{ChildPrompt: "continue", StopParent: true})
@@ -2417,10 +2973,11 @@ func TestChainStopParentAfterDelivery(t *testing.T) {
 	})
 
 	t.Run("refused_stop_keeps_the_delivery", func(t *testing.T) {
-		m, parent := newChainFleet(t,
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "recorded answer"))
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 		parent.Refuse(ctl.MethodSubmit, ctl.CodeSeatHeld, "seat held by a human")
 
 		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
@@ -2444,10 +3001,11 @@ func TestChainStopParentAfterDelivery(t *testing.T) {
 	})
 
 	t.Run("keeps_the_parent_without_the_option", func(t *testing.T) {
-		m, parent := newChainFleet(t,
+		t.Parallel()
+		m, parent, home := newChainFleet(t,
 			prompt(t, "01U1", "", "first question"),
 			assistantEntry(t, "01A1", "01U1", "recorded answer"))
-		child := chainStub(t, m, "01CHILDSESSION00000B")
+		child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 		ch, err := m.CreateChain(t.Context(), parent.SessionID(), child.SessionID(),
 			ChainParams{ChildPrompt: "continue"})
@@ -2467,11 +3025,12 @@ func TestChainStopParentAfterDelivery(t *testing.T) {
 }
 
 func TestChainHandoffAttribution(t *testing.T) {
+	t.Parallel()
 	// the handoff carries the answer the final prompt earned: a human reply
 	// after the chain's line owns the later responses, so the newest-text rule
 	// never steals the wrong answer
-	m, parent := newChainFleet(t)
-	child := chainStub(t, m, "01CHILDSESSION00000B")
+	m, parent, home := newChainFleet(t)
+	child := chainStub(t, m, home, "01CHILDSESSION00000B")
 
 	parent.OnSubmit(func(p ctl.SubmitParams) {
 		parent.Broadcast(ctl.EventEntryAppend, ctl.EntryData{Entry: ctl.Entry{
@@ -2516,13 +3075,14 @@ func TestChainHandoffAttribution(t *testing.T) {
 }
 
 func TestChainFinalPromptRefusesDeadParent(t *testing.T) {
+	t.Parallel()
 	// a recorded-but-not-live parent can hand off its transcript, but a final
 	// prompt can never run there, so create and edit both refuse it up front
-	home := testutil.IsolateHome(t)
+	home := testutil.IsolateDir(t)
 	child := chainPersistStub(t, home, "01CHILDSESSION00000B", "child.jsonl")
 	m := startChainFleetAt(t, chainFleetConfig{store: newMemChainStore()}, home)
 	waitForState(t, m, child.SessionID(), ChildOnline)
-	writeSavedSession(t, "01PARENTSESSION00000A",
+	writeSavedSession(t, home, "01PARENTSESSION00000A",
 		prompt(t, "01U1", "", "first question"),
 		assistantEntry(t, "01A1", "01U1", "recorded answer"))
 	require.True(t, m.savedKnown("01PARENTSESSION00000A"))

@@ -13,7 +13,8 @@ import { useWorkspace } from '../providers/workspace'
 
 // ChainStrip renders one session's live chain links beside the queue chips:
 // the child's wait on its parent (or a fresh failure cause) and the parent's
-// hand-off into its child. Each link cancels through its own chain id and
+// hand-off into its child, held behind a failed turn until a turn of its own
+// ends cleanly. Each link cancels through its own chain id and
 // edits from a freshly read record, so both affordances target the right
 // chain even on a session chained in both directions. QueuedPrompts stays
 // untouched: chain links are not queue rows and never recall or expire.
@@ -71,7 +72,9 @@ export function ChainStrip({ sessionId }: { sessionId: string }) {
       text:
         item.chainFailure !== undefined
           ? `chain failed: ${item.chainFailure}`
-          : `hands off into ${nameFor(outbound)}`,
+          : item.chainHold
+            ? `hands off into ${nameFor(outbound)} after your next turn`
+            : `hands off into ${nameFor(outbound)}`,
       live: item.chainFailure === undefined,
       record: chainById(item.deliveringId),
     })

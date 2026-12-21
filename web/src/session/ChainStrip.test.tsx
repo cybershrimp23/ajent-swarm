@@ -162,6 +162,16 @@ describe('ChainStrip', () => {
     expect(screen.getByTitle('Cancel this chain and the links stacked behind it')).toBeDefined()
   })
 
+  it('names the wait a failed turn owes', async () => {
+    attention = [row({ deliveringTo: CHILD, deliveringId: 'chn_out', chainHold: true })]
+    await mount()
+
+    const strip = await screen.findByLabelText('Session chains')
+    expect(strip.textContent).toContain('hands off into right after your next turn')
+    // the hold is a wait, not a landing: both live affordances stay
+    expect(screen.getByTitle('Cancel this chain and the links stacked behind it')).toBeDefined()
+  })
+
   it('renders a fresh failure without live affordances', async () => {
     chains = [{ ...inboundChain, state: 'failed', reason: 'parent exited' }]
     attention = [

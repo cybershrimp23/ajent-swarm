@@ -732,6 +732,7 @@ type chainFold struct {
 	outbound   string // child session id sessionID feeds
 	outboundID string // that link's chain id
 	failure    string // fresh failure cause, both endpoints carry it
+	held       bool   // the outbound chain waits out sessionID's failed turn
 }
 
 func (m *Manager) chainFolds() []chainFold {
@@ -743,9 +744,17 @@ func (m *Manager) chainFolds() []chainFold {
 		ch := run.ch
 		switch {
 		case chainLive(ch.State):
+			parent := chainFold{sessionID: ch.ParentID, outbound: ch.ChildID, outboundID: ch.ID}
+			// the parent's own failed turn holds its link, the digest names the
+			// wait so the handoff never reads as imminent
+			if chainWaitsOnParent(ch.State) {
+				if st := m.liveStatusLocked(ch.ParentID); st != nil && turnFailed(st) {
+					parent.held = true
+				}
+			}
 			out = append(out,
 				chainFold{sessionID: ch.ChildID, inbound: ch.ParentID, inboundID: ch.ID},
-				chainFold{sessionID: ch.ParentID, outbound: ch.ChildID, outboundID: ch.ID},
+				parent,
 			)
 		case ch.State == ChainFailed && now.Sub(time.UnixMilli(ch.UpdatedAt)) < chainFailedNotice:
 			// both endpoints carry the failure: an exited child keeps no digest
@@ -771,8 +780,18 @@ func foldChainFacts(f *digestFacts, fold chainFold) {
 	if fold.outbound != "" {
 		f.DeliveringTo = fold.outbound
 		f.DeliveringID = fold.outboundID
+		f.ChainHold = fold.held
 	}
 	f.ChainFailure = fold.failure
+}
+
+// chainWaitsOnParent reports whether a live link still gates on its parent's
+// review point, so the parent's failed turn holds it: a waiting link owes its
+// final prompt or bare review, a final or handoff link owes its final turn's
+// answer. Past that the handoff rides collected facts, a later failure holds
+// nothing.
+func chainWaitsOnParent(state string) bool {
+	return state == ChainWaiting || state == ChainFinal || state == ChainHandoff
 }
 
 // startPumpLocked spawns one chain's tick loop, a held run keeps no pump
@@ -952,7 +971,14 @@ func (m *Manager) chainSiblingHeld(parentID, selfID string) bool {
 // liveStatus reads one session's serving row, nil when no live actor holds
 // one.
 func (m *Manager) liveStatus(sessionID string) *Status {
-	a := m.route(sessionID)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.liveStatusLocked(sessionID)
+}
+
+// liveStatusLocked is liveStatus under the manager lock. mu must be held.
+func (m *Manager) liveStatusLocked(sessionID string) *Status {
+	a := m.actorForLocked(sessionID)
 	if a == nil {
 		return nil
 	}
@@ -973,11 +999,22 @@ func (m *Manager) sessionProvider(sessionID string) string {
 }
 
 // chainInReview reports whether one endpoint sits at a completed-turn review
-// point: no work is owed and a turn ended. For a final prompt the turn must
-// have ended after that submit was issued, so a stale prior review never
-// releases the chain while the final turn is still starting.
+// point: no work is owed and a turn ended cleanly. A failed turn is no review
+// point, see turnFailed. For a final prompt the turn must have ended after
+// that submit was issued, so a stale prior review never releases the chain
+// while the final turn is still starting.
 func chainInReview(st *Status, since int64) bool {
-	return !chainHeld(st) && st.LastTurnEnd > 0 && st.LastTurnEnd >= since
+	return !chainHeld(st) && !turnFailed(st) && st.LastTurnEnd > 0 && st.LastTurnEnd >= since
+}
+
+// turnFailed reports whether one row's last turn ended in failure: a transport
+// or context error ended it, or the provider stopped with an error reason. A
+// failed turn holds a chain until the human drives the session through a turn
+// that ends cleanly, the way a recovered parent owes a turn end past its
+// recovery: the chain never hands off a broken answer nor advances on its own.
+// Mirrors stopReasonText's failure cases, keep them in step.
+func turnFailed(st *Status) bool {
+	return st.LastStopErr != "" || st.LastStop == llm.StopError.String()
 }
 
 // chainParentReview reports whether a bare chain's parent reached review. A
@@ -985,7 +1022,8 @@ func chainInReview(st *Status, since int64) bool {
 // its recovery, so the recorded pre-crash conversation never releases it: the
 // session must become active and stop again. Otherwise a restored actor loses
 // the live turn-end stamp, so an idle restored parent with recorded
-// conversation stands in for that review point.
+// conversation stands in for that review point, unless its last turn failed:
+// the recording then proves an earlier review, never this failure's.
 func (m *Manager) chainParentReview(ctx context.Context, snap *chainSnap, st *Status) bool {
 	if since := m.recoveredSince(snap.ch.ParentID); since != 0 {
 		return chainInReview(st, since)
@@ -1002,6 +1040,9 @@ func (m *Manager) chainBareReview(ctx context.Context, snap *chainSnap, st *Stat
 	}
 	if chainInReview(st, 0) {
 		return true
+	}
+	if turnFailed(st) {
+		return false // the human owes a clean turn end first
 	}
 	if snap.restoredAt == 0 || chainHeld(st) || !st.Idle {
 		return false
@@ -1059,6 +1100,9 @@ func (m *Manager) chainWaiting(ctx context.Context, snap *chainSnap) bool {
 	st := m.liveStatus(ch.ParentID)
 	if st != nil && chainHeld(st) {
 		return true
+	}
+	if st != nil && turnFailed(st) {
+		return true // the parent owes a human turn before the chain runs its own
 	}
 	if ch.FinalPrompt == "" {
 		if st == nil {
@@ -1157,12 +1201,13 @@ func (m *Manager) chainFinalReview(ctx context.Context, snap *chainSnap, st *Sta
 // chainFinalStalled reports whether a resumed parent's recorded final turn
 // left no answer to hand off and no live turn is running to earn one, so the
 // prompt runs again instead of the chain waiting on a turn that never comes.
+// A failed turn never re-runs: the human owes the recovery turn.
 func (m *Manager) chainFinalStalled(ctx context.Context, snap *chainSnap, st *Status) bool {
 	if snap.ch.Mark == "" || !m.recoveredResumed(snap.ch.ParentID) {
 		return false
 	}
-	if st != nil && (st.Running || chainHeld(st)) {
-		return false // the answer may still land
+	if st != nil && (st.Running || chainHeld(st) || turnFailed(st)) {
+		return false // the answer may still land, or the human owes a turn
 	}
 	_, ok := m.collectResponse(ctx, snap.ch.ParentID, snap.ch.Mark)
 	return !ok
@@ -1278,6 +1323,11 @@ func (m *Manager) chainHandoff(ctx context.Context, snap *chainSnap) bool {
 		return true // a restored turn still owes its review point
 	}
 	response, ok := m.collectResponse(ctx, ch.ParentID, ch.Mark)
+	if !ok {
+		// the final turn earned no answer, so the turn the human drove after
+		// its failure lends its own: a recovery prompt's reply is the handoff
+		response, ok = m.collectLatestResponse(ctx, ch.ParentID)
+	}
 	if !ok {
 		// a restored turn still running waits for its answer, a turn that
 		// already ended without text failed to earn one
@@ -1600,46 +1650,58 @@ func (m *Manager) findQueueIDIn(ctx context.Context, sessionID, pendingID string
 	return ctl.Entry{}, false
 }
 
-// entryHasQueueID reports whether one entry's message landed under pendingID.
-func entryHasQueueID(e ctl.Entry, pendingID string) bool {
+// entryMessage decodes one committed message entry, false for anything else.
+func entryMessage(e ctl.Entry) (session.MessageData, bool) {
 	if e.Type != string(session.TypeMessage) || len(e.Data) == 0 {
-		return false
+		return session.MessageData{}, false
 	}
 	var md session.MessageData
 	if json.Unmarshal(e.Data, &md) != nil {
-		return false
+		return session.MessageData{}, false
 	}
-	return slices.Contains(md.QueueIDs, pendingID)
+	return md, true
 }
 
-// entryIsUserLine reports whether one entry is a committed human prompt.
+// entryHasQueueID reports whether one entry's message landed under pendingID.
+func entryHasQueueID(e ctl.Entry, pendingID string) bool {
+	md, ok := entryMessage(e)
+	return ok && slices.Contains(md.QueueIDs, pendingID)
+}
+
+// entryIsUserLine reports whether one entry is a committed human prompt: tool
+// results and system-injected context ride under the user role too, but a
+// turn's own tool traffic never owns the answer above it.
 func entryIsUserLine(e ctl.Entry) bool {
-	if e.Type != string(session.TypeMessage) || len(e.Data) == 0 {
-		return false
-	}
-	var md session.MessageData
-	return json.Unmarshal(e.Data, &md) == nil && md.Message.Role == llm.RoleUser
+	md, ok := entryMessage(e)
+	return ok && isUserPrompt(md)
 }
 
 // entryAssistantText returns one entry's assistant text, empty when the
 // entry is not an assistant message or carries no text.
 func entryAssistantText(e ctl.Entry) string {
-	if e.Type != string(session.TypeMessage) || len(e.Data) == 0 {
-		return ""
-	}
-	var md session.MessageData
-	if json.Unmarshal(e.Data, &md) != nil || md.Message.Role != llm.RoleAssistant {
+	md, ok := entryMessage(e)
+	if !ok || md.Message.Role != llm.RoleAssistant {
 		return ""
 	}
 	return strings.TrimSpace(llm.JoinText(md.Message.Content))
 }
 
+// entryResponseText returns one entry's handoff text: the assistant text of a
+// response that ended its turn cleanly, empty for a failed one, so the turn
+// the human drove after a failure hands off its own answer in its place.
+func entryResponseText(e ctl.Entry) string {
+	if md, ok := entryMessage(e); !ok || md.Stop == llm.StopError {
+		return ""
+	}
+	return entryAssistantText(e)
+}
+
 // collectResponse finds the parent's answer to its final prompt: the newest
-// assistant text above the prompt's own entry that no later human line owns,
-// so a conversation the human continued after the chain's line never steals
-// the handoff. The walk stops at the mark entry itself, no id-order assumed,
-// and an unreached mark answers false: entries above the retained window
-// cannot prove which answer the chain owes.
+// clean assistant text above the prompt's own entry that no later human line
+// owns, so a conversation the human continued after the chain's line never
+// steals the handoff. The walk stops at the mark entry itself, no id-order
+// assumed, and an unreached mark answers false: entries above the retained
+// window cannot prove which answer the chain owes.
 func (m *Manager) collectResponse(ctx context.Context, parentID, mark string) (string, bool) {
 	if text, ok := m.collectResponseIn(ctx, parentID, mark, true); ok {
 		return text, true
@@ -1678,7 +1740,7 @@ func (m *Manager) collectResponseIn(ctx context.Context, parentID, mark string, 
 				continue
 			}
 			if answer == "" {
-				answer = entryAssistantText(e)
+				answer = entryResponseText(e)
 			}
 		}
 		if cursor == "" || len(entries) == 0 {
@@ -1687,6 +1749,55 @@ func (m *Manager) collectResponseIn(ctx context.Context, parentID, mark string, 
 		before = cursor
 	}
 	return "", false // an unreached mark never owns the entries above it
+}
+
+// collectLatestResponse finds the parent's newest answer, the one its latest
+// human prompt earned. A final turn that failed left nothing for the chain to
+// hand off, so the recovery turn the human drove afterwards lends its reply.
+func (m *Manager) collectLatestResponse(ctx context.Context, parentID string) (string, bool) {
+	if text, ok := m.latestResponseIn(ctx, parentID, true); ok {
+		return text, true
+	}
+	return m.latestResponseIn(ctx, parentID, false)
+}
+
+// latestResponseIn walks one source newest first for the answer above its
+// newest human prompt. A human line met before any text means that prompt
+// earned none; a recording with no prompt left hands off its newest reply.
+func (m *Manager) latestResponseIn(ctx context.Context, parentID string, live bool) (string, bool) {
+	before := ""
+	answer := ""
+	for range chainCollectPages {
+		var entries []ctl.Entry
+		var cursor string
+		if live {
+			var err error
+			entries, cursor, err = m.Entries(ctx, parentID, before, chainPageEntries)
+			if err != nil {
+				return "", false
+			}
+		} else {
+			page, err := m.SavedEntries(parentID, before, chainPageEntries)
+			if err != nil {
+				return "", false
+			}
+			entries, cursor = page.Entries, page.Cursor
+		}
+		for i := len(entries) - 1; i >= 0; i-- {
+			e := entries[i]
+			if entryIsUserLine(e) {
+				return answer, answer != "" // the newest human prompt bounds the walk
+			}
+			if answer == "" {
+				answer = entryResponseText(e)
+			}
+		}
+		if cursor == "" || len(entries) == 0 {
+			return answer, answer != "" // no prompt bounds the recording
+		}
+		before = cursor
+	}
+	return "", false
 }
 
 // chainLine composes the child's one submit line behind a final prompt: the

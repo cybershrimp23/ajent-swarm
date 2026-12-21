@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/go-analyze/bulk"
-	"github.com/jentfoo/ajent/pkg/client"
 	"github.com/jentfoo/ajent/pkg/ctl"
 	"github.com/jentfoo/ajent/pkg/session"
 )
@@ -52,7 +51,7 @@ type SavedEntriesPage struct {
 // SavedSessions lists every saved session under the ajent home, most
 // recently used first, each with the resume target derived from its row.
 func (m *Manager) SavedSessions() ([]SavedSession, error) {
-	rows, err := client.SavedSessions()
+	rows, err := m.savedSessions()
 	if err != nil {
 		return nil, err
 	}
@@ -128,7 +127,7 @@ func (m *Manager) savedRow(target string) (session.Listed, error) {
 	if target == "" {
 		return session.Listed{}, fmt.Errorf("%w: empty target", ErrUnknownSaved)
 	}
-	rows, err := client.SavedSessions()
+	rows, err := m.savedSessions()
 	if err != nil {
 		return session.Listed{}, err
 	}

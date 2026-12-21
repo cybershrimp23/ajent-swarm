@@ -16,11 +16,21 @@ import (
 // needing a specific home call t.Setenv again with their own.
 func IsolateHome(t *testing.T) string {
 	t.Helper()
-	home, err := os.MkdirTemp("", "ajent-home")
-	if err != nil {
-		t.Fatalf("create isolated AJENT_HOME: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(home) })
+	home := IsolateDir(t)
 	t.Setenv(paths.EnvHome, home)
 	return home
+}
+
+// IsolateDir returns a fresh short temp directory without pinning any
+// environment variable, so tests that inject their home explicitly can run
+// in parallel. The name stays short because control socket paths cap at
+// ~108 bytes.
+func IsolateDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "swarm-t")
+	if err != nil {
+		t.Fatalf("create isolated temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
 }
