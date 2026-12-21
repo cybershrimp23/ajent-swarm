@@ -205,11 +205,10 @@ func serveLaunched(t *testing.T, env *recoveryEnv, sid, transcript string,
 
 	f := fleettest.New(t, env.home, fleettest.Options{
 		SessionID: sid, Token: "stubtok", PID: rec.PID, Transcript: transcript,
+		Entries: entries, // seeded before the listener: the attach backfill must see them
 	})
-	f.SetSnapshot(ctl.State{Session: ctl.Session{ID: sid}})
-	if len(entries) > 0 {
-		f.WriteTranscript(t, entries...)
-	}
+	// no SetSnapshot here: it would replace the seeded head, and the defaults
+	// already name this session
 	waitForState(t, env.m, sid, ChildOnline)
 	return f
 }

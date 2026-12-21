@@ -41,6 +41,11 @@ type Options struct {
 	// Transcript names this stub's transcript file inside home, distinct
 	// names keep sibling stubs from truncating each other's recordings.
 	Transcript string
+	// Entries seed the transcript before the stub accepts a connection. A
+	// caller whose registry record already exists, one a launched child
+	// wrote, is racing its attach backfill otherwise: the first backfill must
+	// see these, never an empty file.
+	Entries []Entry
 }
 
 // RecordedRequest is one request the stub received beside its raw params.
@@ -99,9 +104,7 @@ func New(t *testing.T, home string, opts Options) *Stub {
 	if opts.Transcript != "" {
 		recordTo = filepath.Join(home, opts.Transcript)
 	}
-	if err := os.WriteFile(recordTo, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeTranscript(t, recordTo, opts.Entries) // before the listener: no attach reads an empty seed
 	dir := filepath.Join(home, paths.ControlDirName, opts.SessionID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -134,6 +137,9 @@ func New(t *testing.T, home string, opts Options) *Stub {
 	}
 	f.snap.Session.ID = f.sessionID
 	f.snap.Session.Name = opts.Name
+	if len(opts.Entries) > 0 { // the head is the newest entry on the branch
+		f.snap.Head = opts.Entries[len(opts.Entries)-1].ID
+	}
 	f.snap.Workspace = stubWorkspace
 	f.snap.Cwd = "/repo"
 
@@ -190,6 +196,18 @@ func (f *Stub) WriteTranscript(t *testing.T, entries ...Entry) {
 	f.mu.Lock()
 	path := f.recordTo
 	f.mu.Unlock()
+	writeTranscript(t, path, entries)
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(entries) > 0 { // the head is the newest entry on the branch
+		f.snap.Head = entries[len(entries)-1].ID
+	}
+}
+
+// writeTranscript replaces one transcript file's content with entries.
+func writeTranscript(t *testing.T, path string, entries []Entry) {
+	t.Helper()
 	var buf []byte
 	for _, e := range entries {
 		line, err := json.Marshal(e)
@@ -201,13 +219,6 @@ func (f *Stub) WriteTranscript(t *testing.T, entries ...Entry) {
 	}
 	if err := os.WriteFile(path, buf, 0o600); err != nil {
 		t.Fatal(err)
-	}
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.recordTo = path
-	if len(entries) > 0 { // the head is the newest entry on the branch
-		f.snap.Head = entries[len(entries)-1].ID
 	}
 }
 

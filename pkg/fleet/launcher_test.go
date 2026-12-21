@@ -248,6 +248,28 @@ func setStubRecord(t *testing.T, home, sessionID string) {
 	stubChildEnv(t, home, "serve", sessionID, "")
 }
 
+// spawnOrphanRow starts the stub ajent directly and persists its child row,
+// the shape a live child whose spawning service died leaves behind. No
+// manager owns the process, so whoever stops it records the exit alone.
+func spawnOrphanRow(t *testing.T, home, bin string, cs *fakeChildStore, sid, workspace string) *exec.Cmd {
+	t.Helper()
+	setStubRecord(t, home, sid)
+	cmd := exec.CommandContext(t.Context(), bin) // canceled at test end, like the kill below
+	cmd.SysProcAttr = procAttrs()                // own process group, like every spawn
+	require.NoError(t, cmd.Start())
+	go func() { _ = cmd.Wait() }() // reap: a zombie still answers signal 0
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	_, err := cs.CreateChild(t.Context(), ChildRecord{
+		PID:       cmd.Process.Pid,
+		SessionID: sid,
+		Workspace: workspace,
+		Argv:      "--serve",
+		StartedAt: liveStart(t, cmd.Process.Pid),
+	})
+	require.NoError(t, err)
+	return cmd
+}
+
 func launchWorkspace(t *testing.T, home string) string {
 	t.Helper()
 	ws := filepath.Join(home, "workspace")
@@ -468,20 +490,25 @@ func TestLauncher(t *testing.T) {
 		require.Eventually(t, func() bool { return pidGone(res.PID) }, 3*time.Second, testPoll)
 		rec, ok := env.cs.byPID(res.PID)
 		require.True(t, ok)
-		assert.Equal(t, "stopped by swarm", rec.ExitNote)
+		// either recorder settles the row: the spawning manager's detached
+		// reaper still lives in this process, a shape no restart ever produces
+		assert.False(t, rec.ExitedAt.IsZero())
 	})
 
 	t.Run("readopt_prefers_live_row_for_stop", func(t *testing.T) {
 		t.Parallel()
-		env := newLaunchEnv(t, false)
+		home := testutil.IsolateDir(t)
+		bin := writeStubBin(t, home)
+		cs := newFakeChildStore()
 		const sid = "01STUBRELIVE00001"
-		setStubRecord(t, env.home, sid)
-		ws := launchWorkspace(t, env.home)
+		ws := launchWorkspace(t, home)
 
 		// a previous run of the same session left its exited row behind, the
-		// shape every relaunch of a known session produces
-		_, err := env.cs.CreateChild(t.Context(), ChildRecord{
-			PID:       deadPID(t),
+		// shape every relaunch of a known session produces, and the live run
+		// waits as an orphan: its spawner is gone, only the rows remain
+		twinPID := deadPID(t)
+		_, err := cs.CreateChild(t.Context(), ChildRecord{
+			PID:       twinPID,
 			SessionID: sid,
 			Workspace: ws,
 			Argv:      "--serve",
@@ -490,43 +517,42 @@ func TestLauncher(t *testing.T) {
 			ExitNote:  "exit status 0",
 		})
 		require.NoError(t, err)
-
-		res, err := env.m.Launch(t.Context(), LaunchRequest{Workspace: ws})
-		require.NoError(t, err)
-		require.Equal(t, sid, res.SessionID)
-
-		env.m.Stop() // the child outlives the manager as always
-		assert.False(t, pidGone(res.PID))
+		cmd := spawnOrphanRow(t, home, bin, cs, sid, ws)
 
 		// a restarted service re-adopts through the persisted rows and must
 		// map the session to the live run, never the exited twin
-		env2 := &launchEnv{bin: env.bin, home: env.home, cs: env.cs}
-		env2.m = New(Options{
+		m := New(Options{
 			Log:           testLogger(),
-			Discover:      discoverAt(env2.home),
-			SavedSessions: savedAt(env2.home),
+			Discover:      discoverAt(home),
+			SavedSessions: savedAt(home),
 			PollInterval:  testPoll,
 			BackoffBase:   testBackoff,
 			BackoffMax:    testBackoffHi,
-			AjentBin:      env2.bin,
-			ChildrenDir:   filepath.Join(env2.home, "children"),
-			ChildStore:    env2.cs,
+			AjentBin:      bin,
+			ChildrenDir:   filepath.Join(home, "children"),
+			ChildStore:    cs,
 			KillOnExit:    true,
+			ExitGrace:     40 * time.Millisecond,
+			TermGrace:     40 * time.Millisecond,
 		})
-		env2.m.Start(t.Context())
-		t.Cleanup(env2.m.Stop)
+		m.Start(t.Context())
+		t.Cleanup(m.Stop)
 
 		require.Eventually(t, func() bool {
-			st, ok := rowFor(env2.m.Sessions(), sid)
-			return ok && st.SpawnedBy == SpawnedBySwarm && st.PID == res.PID
+			st, ok := rowFor(m.Sessions(), sid)
+			return ok && st.SpawnedBy == SpawnedBySwarm && st.PID == cmd.Process.Pid
 		}, 3*time.Second, testPoll)
 
 		// the stop must reach the live pid, not answer a stale exited row
-		require.NoError(t, env2.m.StopSession(t.Context(), sid))
-		require.Eventually(t, func() bool { return pidGone(res.PID) }, 3*time.Second, testPoll)
-		rec, ok := env.cs.byPID(res.PID)
+		require.NoError(t, m.StopSession(t.Context(), sid))
+		require.Eventually(t, func() bool { return pidGone(cmd.Process.Pid) }, 3*time.Second, testPoll)
+		rec, ok := cs.byPID(cmd.Process.Pid)
 		require.True(t, ok)
 		assert.Equal(t, "stopped by swarm", rec.ExitNote)
+		// the twin keeps its own exit facts untouched
+		twin, ok := cs.byPID(twinPID)
+		require.True(t, ok)
+		assert.Equal(t, "exit status 0", twin.ExitNote)
 	})
 
 	t.Run("external_resume_behind_stale_row_stops", func(t *testing.T) {
