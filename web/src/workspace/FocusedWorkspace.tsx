@@ -16,13 +16,15 @@ import { sessionDrag, useSessionDrag } from '../ui/dndContext'
 import { overlayOpen } from '../ui/overlayStack'
 import { CheckIcon } from '../ui/icons'
 import { GroupDot } from '../ui/GroupDot'
-import { groupColorStyle, groupMemberCounts } from '../ui/groups'
+import { groupColorStyle, groupMemberCounts, inGroup } from '../ui/groups'
+import type { GroupFilter } from '../ui/groups'
 import { Toasts } from '../hooks/Toasts'
 import { useGroupWrites } from '../hooks/useGroupWrites'
 import { SessionContextMenu, useSessionMenu } from '../session/SessionContextMenu'
 import { AutoGroupToggle } from '../ui/AutoGroupToggle'
 import { useWorkspaceKeys } from './keys'
 import { ShortcutOverlay } from './ShortcutOverlay'
+import { GroupFilterBar } from './GroupFilterBar'
 import { StatusBadge } from '../session/StatusBadge'
 import { OneshotBadge } from '../session/OneshotBadge'
 import {
@@ -55,8 +57,10 @@ function innerControl(ev: MouseEvent): boolean {
 // switcher rows. Dragging one row onto another groups them: the dropped-on
 // row anchors the join or merge, a drag lifted from a picked row carries the
 // whole selection, and the rail never reorders beyond the shared clustering.
-// The selected session persists in the layout profile,
-// recently viewed sessions stay warm in the store, so swapping rows is instant.
+// A strip of group dots caps the rail and narrows it to one group, or to the
+// ungrouped rows, without touching the open view. The selected session
+// persists in the layout profile, recently viewed sessions stay warm in the
+// store, so swapping rows is instant.
 export default function FocusedWorkspace() {
   const { sessions, sessionsLoaded } = useSwarm()
   const auth = useAuth()
@@ -74,6 +78,9 @@ export default function FocusedWorkspace() {
 
   const [searchParams, setSearchParams] = useSearchParams()
   const selected = profile.focused.selectedSessionId
+  // the strip's group filter is view state, never persisted, so a reload never
+  // opens onto a narrowed rail
+  const [groupFilter, setGroupFilter] = useState<GroupFilter | null>(null)
 
   // Deep links select their session once, then leave the URL clean.
   useEffect(() => {
@@ -83,21 +90,44 @@ export default function FocusedWorkspace() {
     setSearchParams({}, { replace: true })
   }, [searchParams, selectFocusedSession, setSearchParams])
 
+  // the live roster in queue order: the rows the strip lists its groups over
+  // and the selection keeps through a filter
+  const roster = useMemo(() => [...needs, ...waiting, ...working], [needs, waiting, working])
+  // a filter whose last row left reads as no filter, so the rail never holds
+  // an empty view over nothing. It narrows every queue alike before the pinned
+  // split, so a filtered rail keeps its sections and pin order
+  const filter = useMemo(
+    () =>
+      groupFilter !== null && roster.some((item) => inGroup(item, groupFilter))
+        ? groupFilter
+        : null,
+    [roster, groupFilter],
+  )
+  const queues = useMemo(() => {
+    if (filter === null) return { needs, waiting, working }
+    const keep = (list: AttentionItem[]) => list.filter((item) => inGroup(item, filter))
+    return { needs: keep(needs), waiting: keep(waiting), working: keep(working) }
+  }, [needs, waiting, working, filter])
+
   // Pinned sessions lead the rail in pin order whatever their live state;
   // the queues below keep only the unpinned rest.
   const pinnedRows = useMemo(() => {
-    const live = [...needs, ...waiting, ...working].filter((item) =>
+    const live = [...queues.needs, ...queues.waiting, ...queues.working].filter((item) =>
       pinnedSessionIds.includes(item.sessionId),
     )
     return live.sort(
       (a, b) => pinnedSessionIds.indexOf(a.sessionId) - pinnedSessionIds.indexOf(b.sessionId),
     )
-  }, [needs, waiting, working, pinnedSessionIds])
+  }, [queues, pinnedSessionIds])
   const unpinned = useMemo(() => {
     const keep = (rows: AttentionItem[]) =>
       rows.filter((item) => !pinnedSessionIds.includes(item.sessionId))
-    return { needs: keep(needs), waiting: keep(waiting), working: keep(working) }
-  }, [needs, waiting, working, pinnedSessionIds])
+    return {
+      needs: keep(queues.needs),
+      waiting: keep(queues.waiting),
+      working: keep(queues.working),
+    }
+  }, [queues, pinnedSessionIds])
   const nameFor = useSessionNamer()
 
   // the unnamed groups' dots report member counts over the listing, the
@@ -111,14 +141,19 @@ export default function FocusedWorkspace() {
     [pinnedRows, unpinned],
   )
   // the rail is a linear list, so ranges follow row order; the whole roster
-  // stays selected through queue moves and only a row that leaves prunes
+  // stays selected through queue moves and a group filter, only a row that
+  // leaves prunes
   const rowKeys = useMemo(() => rows.map((item) => instanceKey(item.sessionId, item.pid)), [rows])
-  const selection = useListSelection(rowKeys, rowKeys, { dismissSelector: '[data-session-id]' })
+  const rosterKeys = useMemo(
+    () => roster.map((item) => instanceKey(item.sessionId, item.pid)),
+    [roster],
+  )
+  const selection = useListSelection(rowKeys, rosterKeys, { dismissSelector: '[data-session-id]' })
   // the selection's session ids, twins collapsed: a context menu opened over
-  // a picked row acts on every picked session
+  // a picked row acts on every picked session, filtered-out rows included
   const selectedSessionIds = useMemo(() => {
     const idsOf = new Map(
-      rows.map((item) => [instanceKey(item.sessionId, item.pid), item.sessionId]),
+      roster.map((item) => [instanceKey(item.sessionId, item.pid), item.sessionId]),
     )
     return [
       ...new Set(
@@ -127,7 +162,7 @@ export default function FocusedWorkspace() {
           .filter((id): id is string => id !== undefined),
       ),
     ]
-  }, [rows, selection.selectedKeys])
+  }, [roster, selection.selectedKeys])
   const [cursorId, setCursorId] = useState<string | null>(selected ?? rows[0]?.sessionId ?? null)
   // the cursor outline is a keyboard affordance: a pointer click moves the
   // cursor without leaving an accent outline that reads like a selection
@@ -444,6 +479,7 @@ export default function FocusedWorkspace() {
   return (
     <div className="workspace focused-workspace">
       <div className="focus-rail">
+        <GroupFilterBar rows={roster} filter={filter} onChange={setGroupFilter} />
         <div
           className="rail-scroll"
           ref={railRef}

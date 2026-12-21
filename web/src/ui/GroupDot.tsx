@@ -1,5 +1,7 @@
 import type { ReactElement } from 'react'
 
+import { groupLabel } from './groups'
+
 // GroupDot is a group's mark leading a session's name: a real button that
 // opens the management editor through `onOpen`, hued by the --group-color
 // property its host spreads, so it carries no color of its own. A press never
@@ -16,7 +18,7 @@ export function GroupDot({
   members: number
   onOpen: () => void
 }): ReactElement {
-  const label = name ?? `Group of ${members} session${members === 1 ? '' : 's'}`
+  const label = groupLabel(name, members)
   return (
     <button
       type="button"

@@ -827,9 +827,10 @@ describe('FocusedWorkspace', () => {
     await openSocket()
 
     // the dot is a real control with an accessible name, one Tab stop the
-    // keyboard can reach and fire like a click
+    // keyboard can reach and fire like a click; the strip above the rows
+    // carries a same-named filter dot, so the query scopes to the row
     const user = userEvent.setup()
-    const dot = screen.getAllByRole('button', { name: 'the task' })[0]
+    const dot = within(railRows()[0]).getByRole('button', { name: 'the task' })
     expect(dot.tagName).toBe('BUTTON')
     dot.focus()
     await user.keyboard('{Enter}')
@@ -847,7 +848,7 @@ describe('FocusedWorkspace', () => {
     renderFocused()
     await openSocket()
 
-    const dot = screen.getAllByRole('button', { name: 'the task' })[0]
+    const dot = within(railRows()[0]).getByRole('button', { name: 'the task' })
     act(() => {
       dot.dispatchEvent(dragEvent('dragstart'))
     })
@@ -855,6 +856,164 @@ describe('FocusedWorkspace', () => {
     await userEvent.setup().click(dot) // the editor opens instead
     expect(await screen.findByRole('dialog', { name: 'Session group' })).toBeInTheDocument()
     expect(railRows().every((row) => !row.className.includes('group-target'))).toBe(true)
+  })
+
+  // grouped attention rows for the filter strip: two needs rows share one
+  // group, the worker sits in another, the waiting row carries none
+  function groupedRows(): AttentionRow[] {
+    return [
+      { ...attentionRows()[0], groupId: 'grp_1', groupName: 'the task', groupColor: 2 },
+      { ...attentionRows()[1], groupId: 'grp_1', groupName: 'the task', groupColor: 2 },
+      { ...attentionRows()[2], groupId: 'grp_2', groupName: 'other', groupColor: 5 },
+      waitingRow(),
+    ]
+  }
+
+  function filterStrip(): HTMLElement {
+    return screen.getByRole('group', { name: 'Filter by group' })
+  }
+
+  it('renders no filter strip while no listed session is grouped', async () => {
+    attention = [...attentionRows(), waitingRow()]
+    renderFocused()
+    await openSocket()
+
+    expect(screen.queryByRole('group', { name: 'Filter by group' })).not.toBeInTheDocument()
+  })
+
+  it('lists the groups in name order with the ungrouped dot last', async () => {
+    attention = groupedRows()
+    renderFocused()
+    await openSocket()
+
+    // one dot per group in its hue, a hollow one for the ungrouped rows, and
+    // nothing pressed or named All while every row shows
+    const dots = within(filterStrip()).getAllByRole('button')
+    expect(dots.map((dot) => dot.getAttribute('aria-label'))).toEqual([
+      'other',
+      'the task',
+      'Ungrouped',
+    ])
+    expect(dots[1]!.style.getPropertyValue('--group-color')).toBe('var(--group-2)')
+    expect(dots[2]).toHaveClass('ungrouped')
+    expect(dots.every((dot) => dot.getAttribute('aria-pressed') === 'false')).toBe(true)
+    expect(within(filterStrip()).queryByRole('button', { name: 'All' })).toBeNull()
+  })
+
+  it('filters the rail to one group and restores it from All', async () => {
+    attention = groupedRows()
+    // the worker is pinned: a filter narrows the Pinned section like any
+    // other, and All brings the pin back on top
+    localStorage.setItem(
+      'swarm.workspace.v1',
+      JSON.stringify({ focused: { pinnedSessionIds: [WORKER] } }),
+    )
+    renderFocused()
+    await openSocket()
+    expect(railRows().map((row) => row.dataset.sessionId)).toEqual([
+      WORKER,
+      REVIEW,
+      DIALOG,
+      '01WAITING00000000',
+    ])
+
+    const user = userEvent.setup()
+    const task = within(filterStrip()).getByRole('button', { name: 'the task' })
+    await user.click(task)
+
+    // only the group's two rows stay, under their own re-counted section, and
+    // the active dot reads pressed with All beside it
+    expect(railRows().map((row) => row.dataset.sessionId)).toEqual([REVIEW, DIALOG])
+    const headings = [...rail().querySelectorAll('.rail-section-title')].map((h) => h.textContent)
+    expect(headings).toEqual(['Needs input (2)'])
+    expect(task).toHaveAttribute('aria-pressed', 'true')
+    expect(within(filterStrip()).getByRole('button', { name: 'other' })).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    )
+
+    await user.click(within(filterStrip()).getByRole('button', { name: 'All' }))
+    expect(railRows().map((row) => row.dataset.sessionId)).toEqual([
+      WORKER,
+      REVIEW,
+      DIALOG,
+      '01WAITING00000000',
+    ])
+    expect(task).toHaveAttribute('aria-pressed', 'false')
+    expect(within(filterStrip()).queryByRole('button', { name: 'All' })).toBeNull()
+  })
+
+  it('clears the filter by pressing the active dot again', async () => {
+    attention = groupedRows()
+    renderFocused()
+    await openSocket()
+
+    const user = userEvent.setup()
+    const other = within(filterStrip()).getByRole('button', { name: 'other' })
+    await user.click(other)
+    expect(railRows().map((row) => row.dataset.sessionId)).toEqual([WORKER])
+
+    await user.click(other)
+    expect(railRows()).toHaveLength(4)
+    expect(other).toHaveAttribute('aria-pressed', 'false')
+  })
+
+  it('narrows to the ungrouped rows from the hollow dot', async () => {
+    attention = groupedRows()
+    renderFocused()
+    await openSocket()
+
+    const user = userEvent.setup()
+    const ungrouped = within(filterStrip()).getByRole('button', { name: 'Ungrouped' })
+    await user.click(ungrouped)
+
+    expect(railRows().map((row) => row.dataset.sessionId)).toEqual(['01WAITING00000000'])
+    expect(ungrouped).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it('keeps the viewed session open and walks the filtered rows', async () => {
+    attention = groupedRows()
+    renderFocused()
+    await openSocket()
+
+    // the worker opens, then the filter hides its row: the view never
+    // navigates or clears
+    const user = userEvent.setup()
+    await user.click(within(rail()).getByText('worker session'))
+    await waitFor(() => expect(mainHeading().textContent).toContain('worker session'))
+    await user.click(within(filterStrip()).getByRole('button', { name: 'the task' }))
+    expect(railRows().map((row) => row.dataset.sessionId)).toEqual([REVIEW, DIALOG])
+    expect(mainHeading().textContent).toContain('worker session')
+
+    // j/k and digits bind to the filtered rows: the cursor rests on the first
+    // visible one, j reaches the dialog and Enter opens it
+    expect(railRows()[0]).toHaveAttribute('data-cursor', 'true')
+    await user.keyboard('j')
+    expect(railRows()[1]).toHaveAttribute('data-cursor', 'true')
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(mainHeading().textContent).toContain('dialog session'))
+  })
+
+  it('drops a filter whose last row left the rail', async () => {
+    attention = groupedRows()
+    renderFocused()
+    await openSocket()
+
+    const user = userEvent.setup()
+    await user.click(within(filterStrip()).getByRole('button', { name: 'the task' }))
+    expect(railRows().map((row) => row.dataset.sessionId)).toEqual([REVIEW, DIALOG])
+
+    // both members leave the digest: the filter has nothing left to narrow,
+    // so the remaining rows all show and no dot reads pressed
+    attention = groupedRows().filter((row) => row.groupId !== 'grp_1')
+    act(() => document.dispatchEvent(new Event('visibilitychange')))
+    await waitFor(() =>
+      expect(railRows().map((row) => row.dataset.sessionId)).toEqual(['01WAITING00000000', WORKER]),
+    )
+    const dots = within(filterStrip()).getAllByRole('button')
+    expect(dots.map((dot) => dot.getAttribute('aria-label'))).toEqual(['other', 'Ungrouped'])
+    expect(dots.every((dot) => dot.getAttribute('aria-pressed') === 'false')).toBe(true)
+    expect(within(filterStrip()).queryByRole('button', { name: 'All' })).toBeNull()
   })
 
   it('queues a follow-up from a row right-click', async () => {

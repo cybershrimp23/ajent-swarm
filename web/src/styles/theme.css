@@ -1915,6 +1915,47 @@ label {
   border-top: 1px solid var(--border);
   background: var(--surface);
 }
+/* the group filter strip caps the rail above its scroll port, so it stays put
+   like the footer: the row dots' own look, one per group in name order, the
+   active dot ringed in its hue with a surface gap */
+.rail-filter {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: calc(var(--unit) * 4);
+  padding: calc(var(--unit) * 2) calc(var(--unit) * 2);
+  border-bottom: 1px solid var(--border);
+}
+.rail-filter .group-dot[aria-pressed='true'] {
+  box-shadow:
+    0 0 0 2px var(--surface),
+    0 0 0 3px var(--group-color);
+}
+/* the ungrouped rows carry no hue: a hollow dashed circle in the muted tone */
+.rail-filter .group-dot.ungrouped {
+  --group-color: var(--muted);
+  background: transparent;
+  border-style: dashed;
+}
+/* All restores the whole rail: a quiet text button at the strip's end, shown
+   only while a filter holds. It never rises above the dots' 10px, so the strip
+   keeps one height whether or not a filter is on; its hit area reaches the
+   strip's padding through an invisible ::after without touching layout */
+.rail-filter-all {
+  position: relative;
+  margin-left: auto;
+  padding: 0 calc(var(--unit) * 2);
+  font-size: var(--fs-xs);
+  line-height: 10px;
+  background: none;
+  border: none;
+  color: var(--muted);
+}
+.rail-filter-all::after {
+  content: '';
+  position: absolute;
+  inset: calc(var(--unit) * -2);
+}
 .rail-row {
   display: flex;
   flex-direction: column;
