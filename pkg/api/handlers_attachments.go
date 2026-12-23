@@ -31,6 +31,10 @@ type attachmentReply struct {
 // The body is multipart/form-data with a single "file" field, bytes are kept
 // verbatim under <state>/attachments/<session id>/.
 func (s *apiServer) handleSessionAttachment(w http.ResponseWriter, r *http.Request) {
+	if s.fleet.IsRemote(r.PathValue("id")) {
+		writeError(w, http.StatusNotImplemented, "remote_unsupported", "attachments are unavailable for remote sessions")
+		return
+	}
 	sessionID := sanitizeAttachmentName(r.PathValue("id"))
 	if sessionID == "" {
 		writeError(w, http.StatusBadRequest, codeInvalidRequest, "session id must not be empty")

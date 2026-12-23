@@ -61,6 +61,9 @@ const recallMirrorPage = 1000
 // An unknown session refuses.
 func (m *Manager) RecallLines(ctx context.Context, sessionID, query string, limit int) ([]RecallLine, error) {
 	a := m.route(sessionID)
+	if a != nil && a.remote {
+		return nil, ErrRemoteUnsupported
+	}
 	if a == nil {
 		return nil, ErrUnknownSession
 	}
@@ -175,7 +178,7 @@ func mergeRecallLines(mirror, ajent []RecallLine) []RecallLine {
 // waits in the ledger for the committed entry's classification. Runs on the
 // actor goroutine, after the submit reply, so recall never gates the send.
 func (a *sessionActor) recordRecallSubmit(params ctl.SubmitParams) {
-	if a.mgr.recallStore == nil || a.view.workspace == "" {
+	if a.remote || a.mgr.recallStore == nil || a.view.workspace == "" {
 		return
 	}
 	line := command.ParseLine(params.Line)

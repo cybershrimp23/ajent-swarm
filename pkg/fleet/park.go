@@ -121,7 +121,11 @@ func (a *sessionActor) handleParkRecall(msg msgParkRecall) {
 // modelProvider names the provider this session's flushes gate on, from its
 // current model key. An unknown key gates on the whole fleet.
 func (a *sessionActor) modelProvider() string {
-	return ProviderOf(a.view.model.Key)
+	provider := ProviderOf(a.view.model.Key)
+	if a.remote {
+		return a.hostID + "\x00" + provider
+	}
+	return provider
 }
 
 // schedulePark arms the flush timer off the parked lines' quiet target: the

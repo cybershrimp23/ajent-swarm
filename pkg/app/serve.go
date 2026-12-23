@@ -20,6 +20,7 @@ import (
 	"github.com/jentfoo/ajent-swarm/pkg/auth"
 	"github.com/jentfoo/ajent-swarm/pkg/fleet"
 	"github.com/jentfoo/ajent-swarm/pkg/logrotate"
+	"github.com/jentfoo/ajent-swarm/pkg/remote"
 	"github.com/jentfoo/ajent-swarm/pkg/sched"
 	"github.com/jentfoo/ajent-swarm/pkg/store"
 )
@@ -135,6 +136,12 @@ func serve(opts Options, stderr io.Writer) int {
 	fleetMgr.Start(ctx)
 	defer fleetMgr.Stop()
 
+	remoteSrv := remote.NewServer(svc, st, fleetMgr, log)
+	if err := remoteSrv.Restore(ctx); err != nil {
+		return fail(fmt.Errorf("restore remote hosts: %w", err))
+	}
+	defer remoteSrv.Close()
+
 	scheduler := sched.New(sched.Options{
 		Log:           log,
 		Store:         st,
@@ -150,6 +157,7 @@ func serve(opts Options, stderr io.Writer) int {
 		Auth:                 svc,
 		Fleet:                fleetMgr,
 		Sched:                scheduler,
+		Remote:               remoteSrv,
 		AttachmentsDir:       filepath.Join(dir, attachDirName),
 		AllowRemoteBootstrap: opts.AllowRemoteBootstrap,
 		Log:                  log,

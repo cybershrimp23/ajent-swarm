@@ -48,7 +48,7 @@ func (m *Manager) maybeNameSession(a *sessionActor) {
 // existing stored title or clear wins, so a rename landing while the labeler
 // runs is never overwritten. A one-shot is never titled.
 func (m *Manager) maybeNameSessionFrom(a *sessionActor, prompt string) {
-	if m.bin == "" || m.noNaming || m.titleStore == nil || prompt == "" || a.oneshot.Load() {
+	if a.remote || m.bin == "" || m.noNaming || m.titleStore == nil || prompt == "" || a.oneshot.Load() {
 		return
 	}
 	m.mu.Lock()

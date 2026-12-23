@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,6 +27,9 @@ type FileSuggestion struct {
 // service home. An unreadable or missing directory answers empty: completion
 // stays silent rather than erroring in the composer.
 func (m *Manager) Files(ctx context.Context, sessionID string, query string) ([]FileSuggestion, error) {
+	if m.IsRemote(sessionID) {
+		return nil, fmt.Errorf("%w: @-file completion", ErrRemoteUnsupported)
+	}
 	snap, err := m.Snapshot(ctx, sessionID)
 	if err != nil {
 		return nil, err

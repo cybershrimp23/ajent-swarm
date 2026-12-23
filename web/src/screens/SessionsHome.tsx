@@ -502,6 +502,11 @@ function SessionCard({
         <span className={`badge ${stateClass}`}>{s.state}</span>
         {twin && <span className="badge">pid {s.pid ?? 0}</span>}
         {s.spawnedBy === 'swarm' && <span className="badge accent">swarm</span>}
+        {s.spawnedBy === 'remote' && (
+          <span className="badge accent" title={`Remote host ${s.hostId ?? ''}`}>
+            {s.hostName ?? 'remote'}
+          </span>
+        )}
         {/* ended or alive, the mark stays */}
         {s.oneshot === true && <OneshotBadge />}
         {/* a held seat means a takeover is needed; the free default stays quiet */}

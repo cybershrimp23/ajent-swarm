@@ -13,6 +13,7 @@ import (
 
 	"github.com/jentfoo/ajent-swarm/pkg/auth"
 	"github.com/jentfoo/ajent-swarm/pkg/fleet"
+	"github.com/jentfoo/ajent-swarm/pkg/remote"
 	"github.com/jentfoo/ajent-swarm/pkg/sched"
 	"github.com/jentfoo/ajent-swarm/pkg/web"
 )
@@ -28,6 +29,7 @@ type Config struct {
 	Auth                 *auth.Service
 	Fleet                *fleet.Manager   // session listing, streams and commands
 	Sched                *sched.Scheduler // job CRUD, manual fires and run history
+	Remote               *remote.Server   // authenticated outbound host connectors
 	AttachmentsDir       string           // where composer uploads land for @-reference submits
 	AllowRemoteBootstrap bool             // non-loopback may set the first password
 	Log                  *slog.Logger
@@ -38,6 +40,7 @@ type apiServer struct {
 	auth                 *auth.Service
 	fleet                *fleet.Manager
 	sched                *sched.Scheduler
+	remote               *remote.Server
 	attachmentsDir       string
 	allowRemoteBootstrap bool
 	loginLimiter         *auth.FailLimiter // failed-login budget per source address
@@ -58,6 +61,7 @@ func Handler(cfg Config) http.Handler {
 		auth:                 cfg.Auth,
 		fleet:                cfg.Fleet,
 		sched:                cfg.Sched,
+		remote:               cfg.Remote,
 		attachmentsDir:       cfg.AttachmentsDir,
 		allowRemoteBootstrap: cfg.AllowRemoteBootstrap,
 		loginLimiter:         auth.NewFailLimiter(loginFailuresAllowed, loginWindow),
@@ -76,6 +80,9 @@ func Handler(cfg Config) http.Handler {
 		{http.MethodPost, auth.BootstrapPath, srv.handleBootstrap},
 
 		{http.MethodGet, "/api/stream", srv.handleStream},
+		{http.MethodGet, "/api/hosts", srv.handleHostList},
+		{http.MethodPost, "/api/hosts", srv.handleHostCreate},
+		{http.MethodDelete, "/api/hosts/{id}", srv.handleHostDelete},
 		{http.MethodGet, "/api/sessions", srv.handleSessionList},
 		{http.MethodPost, "/api/sessions", srv.handleLaunch},
 		{http.MethodGet, "/api/sessions/{id}/entries", srv.handleSessionEntries},
@@ -162,6 +169,9 @@ func Handler(cfg Config) http.Handler {
 	})
 
 	root := http.NewServeMux()
+	if cfg.Remote != nil {
+		root.Handle(remote.Path, cfg.Remote)
+	}
 	root.Handle("/api/", cfg.Auth.Middleware(exemptFromAuth)(apiMux))
 	root.Handle("/", web.Handler())
 

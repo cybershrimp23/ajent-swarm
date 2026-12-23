@@ -6,6 +6,7 @@ import { useSwarm } from '../providers/swarm'
 import { useWorkspace } from '../providers/workspace'
 import { AutoGroupToggle } from '../ui/AutoGroupToggle'
 import { TitleModelSelect } from '../shell/TitleModelSelect'
+import { HostsSettings } from '../shell/HostsSettings'
 
 // MobileSettings is the full-screen global settings entry point: theme lives
 // inside it rather than in mobile chrome, beside swarm's own settings and the
@@ -39,6 +40,7 @@ export default function MobileSettings(): ReactElement {
       <section aria-label="Global settings" className="card">
         <AutoGroupToggle />
         <TitleModelSelect />
+        <HostsSettings />
         <p className="muted" style={{ margin: 0, fontSize: 'var(--fs-small)' }}>
           Per-session agent settings live in each session's actions menu.
         </p>

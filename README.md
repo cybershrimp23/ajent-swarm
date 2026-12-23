@@ -6,7 +6,7 @@
 
 Central controller for managing multiple [ajent](https://github.com/jentfoo/ajent) sessions from a browser. Swarm runs on the machine where your agents run and gives you one place to watch them all, jump into any conversation, and put routine prompts on a schedule.
 
-The project is deliberately local-first and single-user. It serves one unix account, keeps its state under `~/.ajent/swarm/`, and only talks to ajent sessions living on the same machine. Swarm drives `ajent --serve` children rather than patching or replacing ajent, so a working terminal setup is all you need.
+The project is deliberately local-first and single-user. It serves one unix account and keeps its state under `~/.ajent/swarm/`. It manages local ajent sessions directly and can also accept outbound connections from remote hosts. Swarm drives `ajent --serve` children rather than patching or replacing ajent, so a working terminal setup is all you need.
 
 Feedback is welcome. Please open issues if you have any suggestions or comments.
 
@@ -68,4 +68,45 @@ Run `ajent-swarm --help` for the full flag list. The useful knobs:
 * `--kill-children-on-shutdown` - take running agents down when the service exits (they outlive it by default)
 
 Only one instance may run per state directory.
+
+## Remote hosts
+
+A central swarm can manage sessions on other machines through small outbound
+connectors. Remote hosts need no inbound ports. The central web UI and every
+management API still require the normal user login; connector credentials are
+separate and cannot authenticate to those APIs.
+
+1. Terminate HTTPS at a reverse proxy on the central server, forwarding to
+   swarm on loopback. Use a valid certificate and do not expose plain HTTP
+   remotely. Plain `ws://` is accepted only for loopback development.
+2. Sign in to central swarm and open **Global settings → Remote hosts → Add
+   host**. Save the displayed token; it is shown once and only its SHA-256
+   hash is stored centrally.
+3. Run the displayed command on the remote host and paste the token when
+   prompted. Alternatively, set `AJENT_SWARM_HOST_TOKEN` in a protected
+   environment file. The connector command is:
+
+   ```sh
+   ajent-swarm agent --server wss://swarm.example.com/api/agent --token-stdin
+   ```
+
+4. Start `ajent --serve` normally on that host. The connector discovers it,
+   performs transcript backfill locally, and registers it centrally. Remote
+   sessions carry a host badge in the session list.
+
+Each host has a unique revocable credential. **Revoke** closes its active
+connections, prevents reconnects, and removes its remote roster. Connectors
+reconnect with backoff; a network drop shows `reconnecting`, not a local
+process exit.
+
+The first remote release supports listing, live backfill/events, prompt and
+control commands, dialogs, settings, stop through `/exit`, reconnect, and
+rewind transcript reads. Remote launching, scheduled jobs, automatic recovery,
+attachments, chains, workspace recall, and `@` file completion are not yet supported.
+Operations that would otherwise execute or read files on the central host are
+explicitly refused for remote sessions.
+
+For offline enrollment while the central service is stopped,
+`ajent-swarm add-host --name laptop` prints a one-time token. The authenticated
+UI is the normal administration path.
 

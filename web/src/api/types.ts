@@ -237,7 +237,9 @@ export interface SessionStatus {
   lastStop?: string // stop reason of the last finished turn
   lastStopErr?: string // transport or context failure that ended it
   exitedAt?: number // unix milliseconds, ended sessions
-  spawnedBy: 'swarm' | 'external'
+  spawnedBy: 'swarm' | 'external' | 'remote'
+  hostId?: string
+  hostName?: string
   argv?: string
   logPath?: string
   exitCode?: number | null
@@ -310,6 +312,20 @@ export interface AttentionAck {
 export interface EntriesPage {
   entries: Entry[]
   cursor?: string
+}
+
+export interface RemoteHost {
+  id: string
+  name: string
+  createdAt: string
+  lastUsed?: string
+  connected: boolean
+}
+
+export interface RemoteHostCreated {
+  name: string
+  token: string
+  command: string
 }
 
 // MeReply is GET /api/me for an authenticated principal.

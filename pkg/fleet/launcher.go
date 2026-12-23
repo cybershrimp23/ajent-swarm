@@ -433,6 +433,24 @@ func (m *Manager) StopSession(ctx context.Context, sessionID string) (err error)
 
 func (m *Manager) stopSession(ctx context.Context, sessionID string) error {
 	a := m.route(sessionID)
+	if a != nil && a.remote {
+		upstreamErr, err := mailboxCall(ctx, a, func(reply chan error) actorMsg { return msgStop{reply: reply} })
+		if err != nil {
+			return err
+		}
+		if upstreamErr == nil {
+			if m.awaitEnded(a, nil, 0, m.exitGrace+m.termGrace) {
+				return nil
+			}
+			return fmt.Errorf("remote session did not exit after %s", stopLine)
+		}
+		err = upstreamErr
+		var ce *ctl.Error
+		if errors.As(err, &ce) {
+			return err
+		}
+		return fmt.Errorf("remote session cannot be stopped: %w", err)
+	}
 	pid := 0
 	m.mu.Lock()
 	cp := m.childBySession[sessionID]

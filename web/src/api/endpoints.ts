@@ -29,6 +29,8 @@ import type {
   ResolveAnswer,
   ResolveReply,
   RecoveryReply,
+  RemoteHost,
+  RemoteHostCreated,
   RewindCandidates,
   RewindReply,
   Run,
@@ -50,6 +52,17 @@ export const auth = {
     post<void>('/api/auth/login', { username, password }),
   logout: () => post<void>('/api/auth/logout'),
   bootstrap: (password: string) => post<void>('/api/auth/bootstrap', { password }),
+}
+
+// Enrolled outbound connectors. Creation returns the host token only once.
+export const hosts = {
+  list: () => get<RemoteHost[]>('/api/hosts'),
+  create: (name: string) =>
+    post<RemoteHostCreated>('/api/hosts', {
+      name,
+      server: `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/agent`,
+    }),
+  revoke: (id: string) => del<void>(`/api/hosts/${encodeURIComponent(id)}`),
 }
 
 // Session listing and lifecycle.

@@ -11,6 +11,7 @@ import (
 
 	"github.com/jentfoo/ajent/pkg/client"
 	"github.com/jentfoo/ajent/pkg/ctl"
+	"github.com/jentfoo/ajent/pkg/session"
 )
 
 // holderName is the seat name swarm claims on sessions it spawned, so a
@@ -41,6 +42,7 @@ const protocolMismatchText = "speaks control protocol"
 type actorKey struct {
 	sessionID string
 	token     string
+	hostID    string // empty for local Unix-socket instances
 }
 
 // digestFacts carries one live session's progress and dialog facts shared by
@@ -131,6 +133,8 @@ type Status struct {
 	// unknown. ExitCode appears once reaped, negative when a signal ended it,
 	// LogTail carries ajent's own failure hints for a reopen affordance.
 	SpawnedBy string `json:"spawnedBy"`
+	HostID    string `json:"hostId,omitempty"`
+	HostName  string `json:"hostName,omitempty"`
 	Argv      string `json:"argv,omitempty"`
 	LogPath   string `json:"logPath,omitempty"`
 	ExitCode  *int   `json:"exitCode,omitempty"`
@@ -215,8 +219,14 @@ type sessionActor struct {
 
 	// actor-goroutine-confined state below
 	// conn is set only once prepare succeeds and cleared by closeConn
-	conn       *client.Conn
+	conn       ControlConn
 	transcript string // transcript file this instance's hello named
+	remote     bool
+	hostID     string
+	hostName   string
+	nativeID   string
+	remoteInit *RemoteBackfill
+	exitedAt   int64
 	gen        uint64 // connection generation, stale messages drop by it
 	view       *view
 	pending    map[*subscription]struct{} // subscribers waiting for the first backfill
@@ -305,7 +315,7 @@ func (a *sessionActor) tryConnect() bool {
 		target = inst
 	}
 
-	conn, hello, err := client.Dial(target.Socket)
+	conn, hello, err := dialControl(target)
 	if err != nil {
 		detail := err.Error()
 		if strings.Contains(detail, protocolMismatchText) {
@@ -354,12 +364,12 @@ func (a *sessionActor) follow() (ctl.Instance, bool) {
 }
 
 // prepare claims the seat per policy and seeds the view from backfill.
-func (a *sessionActor) prepare(conn *client.Conn, hello ctl.Hello) error {
+func (a *sessionActor) prepare(conn ControlConn, hello ctl.Hello) error {
 	a.inst.PID = hello.PID
 	a.transcript = hello.TranscriptPath
 	a.oneshot.Store(a.inst.Oneshot || (!hello.Interactive && !hello.Serve))
 	// spawned by swarm: force-claim as holder swarm, never a one-shot
-	owned := a.mgr.ownedInstance(a.inst) && !a.oneshot.Load()
+	owned := !a.remote && a.mgr.ownedInstance(a.inst) && !a.oneshot.Load()
 	if owned {
 		cctx, cancel := a.callWait()
 		defer cancel()
@@ -370,7 +380,16 @@ func (a *sessionActor) prepare(conn *client.Conn, hello ctl.Hello) error {
 
 	bctx, bcancel := context.WithTimeout(a.ctx, backfillWait)
 	defer bcancel()
-	snap, branch, watermark, err := conn.Backfill(bctx)
+	var snap ctl.State
+	var branch []session.Entry
+	var watermark uint64
+	var err error
+	if a.remoteInit != nil {
+		snap, branch, watermark = a.remoteInit.State, a.remoteInit.Entries, a.remoteInit.Watermark
+		a.remoteInit = nil
+	} else {
+		snap, branch, watermark, err = conn.Backfill(bctx)
+	}
 	if err != nil {
 		// serve mode always records: a missing transcript reports, not renders
 		return fmt.Errorf("backfill: %w", err)
@@ -640,11 +659,16 @@ func (a *sessionActor) exit(reason string) {
 		return
 	}
 	a.clearParked() // nothing can flush past an exit
+	if a.exitedAt == 0 {
+		a.exitedAt = time.Now().UnixMilli()
+	}
 	a.closeConn()
 	a.publishChild(ChildExited, reason)
 	if a.view != nil && !a.view.hadActivity() {
 		a.mgr.mu.Lock()
-		a.mgr.markEmptyRunLocked(a.inst.PID) // ajent drops empty transcripts at exit
+		if !a.remote {
+			a.mgr.markEmptyRunLocked(a.inst.PID) // ajent drops empty transcripts at exit
+		}
 		a.mgr.mu.Unlock()
 	}
 	a.log.Info("session exited", "reason", reason)
@@ -694,6 +718,12 @@ func (a *sessionActor) refreshStatus() {
 		digestFacts: digestFacts{SessionID: a.key.sessionID, PID: a.inst.PID, Oneshot: a.oneshot.Load()},
 		State:       a.state,
 		Detail:      a.detail,
+		ExitedAt:    a.exitedAt,
+		HostID:      a.hostID,
+		HostName:    a.hostName,
+	}
+	if a.remote {
+		st.SpawnedBy = SpawnedByRemote
 	}
 	if a.view != nil {
 		st.served = true // the listing and attention feeds only trust a seeded view

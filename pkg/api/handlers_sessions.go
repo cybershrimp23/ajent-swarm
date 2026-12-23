@@ -79,6 +79,10 @@ func writeCommandFailure(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, codeSessionNotFound, "")
 		return
 	}
+	if errors.Is(err, fleet.ErrRemoteUnsupported) {
+		writeError(w, http.StatusNotImplemented, "remote_unsupported", err.Error())
+		return
+	}
 	var ce *ctl.Error
 	if errors.As(err, &ce) {
 		writeError(w, statusForControl(ce), ce.Code, ce.Message)

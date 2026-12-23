@@ -779,6 +779,9 @@ func (m *Manager) oneshotsLocked() map[string]bool {
 // so the client can explain a switch that stood down.
 // Runs at launch only, so a restart never re-applies it.
 func (m *Manager) inheritWorkspaceGroup(sessionID, workspace string) *LaunchGroup {
+	if m.IsRemote(sessionID) {
+		return nil
+	}
 	workspace = strings.TrimSpace(workspace)
 	if sessionID == "" || workspace == "" {
 		return nil

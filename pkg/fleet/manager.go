@@ -191,6 +191,7 @@ type Manager struct {
 	noticeMu    sync.Mutex             // guards the notice sinks below
 	noticeNext  int64                  // broadcast sink registration counter
 	noticeSinks map[int64]func([]byte) // live stream connections, never blocking
+	remoteIDs   map[remoteInstanceKey]string
 }
 
 // New builds a manager, Start begins the registry watch.
@@ -248,6 +249,7 @@ func New(opts Options) *Manager {
 		recoveredAt:     make(map[string]int64),
 		recoveredKept:   make(map[string]struct{}),
 		noticeSinks:     make(map[int64]func([]byte)),
+		remoteIDs:       make(map[remoteInstanceKey]string),
 	}
 	if m.optsOwned == nil {
 		m.optsOwned = func(ctl.Instance) bool { return false }
@@ -389,6 +391,9 @@ func (m *Manager) diff() error {
 	var stopping []*sessionActor
 	var gone []*subscription // hosted by the instances this pass retires
 	for key, a := range m.actors {
+		if a.remote {
+			continue
+		}
 		if !slices.ContainsFunc(live, func(in ctl.Instance) bool {
 			return in.SessionID == key.sessionID && in.Token == key.token
 		}) {
@@ -792,9 +797,11 @@ func (m *Manager) Sessions() []Status {
 	tracked := make(map[string]struct{}, len(actors))
 	for _, a := range actors {
 		st := *a.status.Load()
-		st.SpawnedBy = SpawnedByExternal
+		if !a.remote {
+			st.SpawnedBy = SpawnedByExternal
+		}
 		rows = append(rows, &st)
-		if st.PID > 0 {
+		if st.PID > 0 && !a.remote {
 			byInstancePID[st.PID] = &st
 		}
 		tracked[st.SessionID] = struct{}{}
@@ -971,7 +978,11 @@ func providerTouches(key, provider string) bool {
 func (m *Manager) ProviderBusyAt(provider string) time.Time {
 	var last time.Time
 	for _, st := range m.servingStatuses() {
-		if !providerTouches(ProviderOf(st.Model), provider) {
+		candidate := ProviderOf(st.Model)
+		if st.HostID != "" {
+			candidate = st.HostID + "\x00" + candidate
+		}
+		if !providerTouches(candidate, provider) {
 			continue // another provider's session, its facts stay on that gate
 		}
 		if at := st.busyAt(); at.After(last) {

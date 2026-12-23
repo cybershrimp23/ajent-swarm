@@ -193,6 +193,9 @@ func (m *Manager) chainFinalNextAttemptLocked(snap *chainSnap) string {
 // no active chain may already target the child, and the link may not close a
 // cycle.
 func (m *Manager) CreateChain(ctx context.Context, parent, child string, p ChainParams) (Chain, error) {
+	if m.IsRemote(parent) || m.IsRemote(child) {
+		return Chain{}, ErrRemoteUnsupported
+	}
 	p.ChildPrompt = strings.TrimSpace(p.ChildPrompt)
 	p.Command = strings.TrimSpace(p.Command)
 	if strings.TrimSpace(parent) == "" || strings.TrimSpace(child) == "" ||
@@ -1506,12 +1509,22 @@ func (m *Manager) chainCommandDir(childID string) string {
 func (m *Manager) chainPrepare(ctx context.Context, snap *chainSnap, composed string) string {
 	line := composed
 	if cmd := strings.TrimSpace(snap.ch.Command); cmd != "" {
-		// the block lands ahead of the child prompt, past the handoff header
-		// when one rides, so the composed line still parses as chained
 		head, prompt := "", composed
 		if sep := strings.LastIndex(composed, chainLineSep); sep >= 0 {
 			head, prompt = composed[:sep+len(chainLineSep)], composed[sep+len(chainLineSep):]
 		}
+		if m.IsRemote(snap.ch.ChildID) || m.IsRemote(snap.ch.ParentID) {
+			line = head + chainPreRun(cmd, chainCommandOutcome(-1, ErrRemoteUnsupported), "", prompt)
+			m.mu.Lock()
+			if run := m.chains[snap.ch.ID]; run != nil && chainLive(run.ch.State) {
+				run.prepared = line
+			}
+			m.mu.Unlock()
+			snap.prepared = line
+			return line
+		}
+		// the block lands ahead of the child prompt, past the handoff header
+		// when one rides, so the composed line still parses as chained
 		out, code, err := runChainCommand(ctx, m.chainCommandDir(snap.ch.ChildID), cmd)
 		line = head + chainPreRun(cmd, chainCommandOutcome(code, err), out, prompt)
 	}

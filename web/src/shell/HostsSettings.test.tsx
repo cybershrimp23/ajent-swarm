@@ -1,0 +1,45 @@
+import { render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { hosts } from '../api/endpoints'
+import { HostsSettings } from './HostsSettings'
+
+vi.mock('../api/endpoints', () => ({
+  hosts: { list: vi.fn(), create: vi.fn(), revoke: vi.fn() },
+}))
+vi.mock('../session/CopyButton', () => ({ CopyButton: () => <button>Copy</button> }))
+
+const list = vi.mocked(hosts.list)
+const create = vi.mocked(hosts.create)
+const revoke = vi.mocked(hosts.revoke)
+
+describe('HostsSettings', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    list.mockResolvedValue([{ id: 'host_1', name: 'laptop', createdAt: '', connected: true }])
+  })
+
+  it('shows connection state', async () => {
+    render(<HostsSettings />)
+    expect(await screen.findByText('laptop')).toBeInTheDocument()
+    expect(screen.getByText('(connected)')).toBeInTheDocument()
+  })
+
+  it('shows one time command', async () => {
+    create.mockResolvedValue({ name: 'laptop', token: 'swa_secret', command: 'ajent-swarm agent' })
+    render(<HostsSettings />)
+    await userEvent.type(screen.getByLabelText('Host name'), 'laptop')
+    await userEvent.click(screen.getByRole('button', { name: 'Add host' }))
+    expect(await screen.findByText('ajent-swarm agent')).toBeInTheDocument()
+    expect(screen.getByText(/shown only once/i)).toBeInTheDocument()
+  })
+
+  it('confirms revocation', async () => {
+    revoke.mockResolvedValue(undefined)
+    render(<HostsSettings />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Revoke' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Confirm revoke' }))
+    await waitFor(() => expect(revoke).toHaveBeenCalledWith('host_1'))
+  })
+})

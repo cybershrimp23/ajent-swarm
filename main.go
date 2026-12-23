@@ -28,6 +28,10 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return lifecycleRun(cmdStop, app.Stop, argv[1:], stdout, stderr)
 		case cmdStatus:
 			return lifecycleRun(cmdStatus, app.Status, argv[1:], stdout, stderr)
+		case "agent":
+			return agentRun(argv[1:], os.Stdin, stderr)
+		case "add-host":
+			return addHostRun(argv[1:], stdout, stderr)
 		}
 	}
 

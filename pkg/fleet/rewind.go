@@ -73,6 +73,16 @@ func (m *Manager) Candidates(ctx context.Context, sessionID string) (RewindCandi
 	if !src.ok {
 		return RewindCandidates{}, notReady()
 	}
+	if a.remote {
+		if a.conn == nil {
+			return RewindCandidates{}, notReady()
+		}
+		entries, err := a.remoteTranscript(ctx, src.head)
+		if err != nil {
+			return RewindCandidates{}, fmt.Errorf("reading remote transcript: %w", err)
+		}
+		return rewindCandidates(entries, src.head), nil
+	}
 	if src.path == "" { // serve mode always records, so this is a broken hello
 		return RewindCandidates{}, errors.New("session recording is off: no transcript to read")
 	}

@@ -68,7 +68,9 @@ export function AgentSettingsMenu({ sessionId }: { sessionId: string }): ReactEl
   const [picking, setPicking] = useState(false)
   // the listing is the state of record, a session missing from it reads live
   // until proven otherwise
-  const ended = childEnded(sessions.find((s) => s.sessionId === sessionId)?.state ?? '')
+  const session = sessions.find((s) => s.sessionId === sessionId)
+  const ended = childEnded(session?.state ?? '')
+  const remote = session?.spawnedBy === 'remote'
 
   return (
     <HamburgerDialog label="Agent settings" title="Agent settings for this session">
@@ -90,7 +92,7 @@ export function AgentSettingsMenu({ sessionId }: { sessionId: string }): ReactEl
               hand off from; grouping works for ended rows too, so its entry
               stays, and an ungrouped session lands on the picker */}
           <div className="settings-chain-entry">
-            {!ended && (
+            {!ended && !remote && (
               <>
                 <button type="button" onClick={() => setQueueDraft({ parentId: sessionId })}>
                   Chain new session…
