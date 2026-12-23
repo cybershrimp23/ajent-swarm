@@ -79,15 +79,6 @@ export function HostsSettings(): ReactElement {
       </form>
       {created && (
         <div className="card" role="status">
-          <strong>
-            Save this one-time registration token now. It expires at{' '}
-            {new Date(created.expiresAt).toLocaleString()} and cannot be reused.
-          </strong>
-          <p>
-            Copy and run this complete command once on the remote host. It redeems the token, saves
-            the shared secret, and enables a per-user systemd service. The token is visible in shell
-            history and the process list until it is redeemed or expires.
-          </p>
           <div className="setting-row">
             <code style={{ overflowWrap: 'anywhere' }}>{created.command}</code>
             <CopyButton text={created.command} className="" />

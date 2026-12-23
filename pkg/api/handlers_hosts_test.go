@@ -30,7 +30,7 @@ func TestHostHandlers(t *testing.T) {
 		require.Equal(t, http.StatusCreated, code)
 		assert.NotEmpty(t, created.Token)
 		assert.NotEmpty(t, created.ExpiresAt)
-		assert.Contains(t, created.Command, "agent install")
+		assert.Contains(t, created.Command, "~/.local/bin/ajent-swarm agent install")
 		assert.Contains(t, created.Command, "--registration-token")
 		assert.Contains(t, created.Command, created.Token)
 		assert.NotContains(t, created.Command, "--registration-token-stdin")

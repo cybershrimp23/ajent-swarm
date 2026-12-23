@@ -91,7 +91,7 @@ separate and cannot authenticate to those APIs.
    includes the registration token directly:
 
    ```sh
-   ajent-swarm agent install \
+   ~/.local/bin/ajent-swarm agent install \
      --server wss://swarm.example.com/api/agent \
      --registration-token swr_one_time_secret
    ```
