@@ -78,7 +78,7 @@ func (s *apiServer) handleHostCreate(w http.ResponseWriter, r *http.Request) {
 	if server == "" {
 		server = "wss://" + r.Host + remote.Path
 	}
-	command := fmt.Sprintf("ajent-swarm agent install --server %s --registration-token-stdin", shellQuote(server))
+	command := fmt.Sprintf("ajent-swarm agent install --server %s --registration-token %s", shellQuote(server), shellQuote(token))
 	writeJSON(w, http.StatusCreated, hostCreateBody{Name: req.Name, Token: token,
 		Command: command, ExpiresAt: rfcTime(expires)})
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/spf13/pflag"
 
@@ -62,14 +63,12 @@ func validateAgentInvocation(server, configPath, token string) error {
 	return nil
 }
 
-func agentInstallRun(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
+func agentInstallRun(argv []string, _ io.Reader, stdout, stderr io.Writer) int {
 	var server, token, configDir, unitDir string
-	var tokenStdin bool
 	fs := pflag.NewFlagSet("agent install", pflag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&server, "server", "", "central connector URL (wss://host/api/agent)")
 	fs.StringVar(&token, "registration-token", "", "one-time registration token")
-	fs.BoolVar(&tokenStdin, "registration-token-stdin", false, "read the one-time registration token from stdin")
 	fs.StringVar(&configDir, "config-dir", "", "credential directory override")
 	fs.StringVar(&unitDir, "unit-dir", "", "systemd user unit directory override")
 	if err := fs.Parse(argv); err != nil {
@@ -78,22 +77,9 @@ func agentInstallRun(argv []string, stdin io.Reader, stdout, stderr io.Writer) i
 		}
 		return exitUsage
 	}
-	if fs.NArg() != 0 || server == "" {
-		_, _ = fmt.Fprintln(stderr, "ajent-swarm: usage: agent install --server URL [--registration-token TOKEN | --registration-token-stdin]")
+	if fs.NArg() != 0 || server == "" || strings.TrimSpace(token) == "" {
+		_, _ = fmt.Fprintln(stderr, "ajent-swarm: usage: agent install --server URL --registration-token TOKEN")
 		return exitUsage
-	}
-	if tokenStdin {
-		if token != "" {
-			_, _ = fmt.Fprintln(stderr, "ajent-swarm: use only one registration token input")
-			return exitUsage
-		}
-		_, _ = fmt.Fprint(stderr, "Registration token: ")
-		raw, err := bufio.NewReader(io.LimitReader(stdin, 4096)).ReadString('\n')
-		if err != nil && len(raw) == 0 {
-			_, _ = fmt.Fprintf(stderr, "ajent-swarm: read registration token: %v\n", err)
-			return exitUsage
-		}
-		token = raw
 	}
 	err := app.InstallAgent(context.Background(), app.AgentInstallOptions{
 		Server: server, RegistrationToken: token, ConfigDir: configDir, UnitDir: unitDir, Stdout: stdout,

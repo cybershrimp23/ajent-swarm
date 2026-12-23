@@ -31,8 +31,9 @@ func TestHostHandlers(t *testing.T) {
 		assert.NotEmpty(t, created.Token)
 		assert.NotEmpty(t, created.ExpiresAt)
 		assert.Contains(t, created.Command, "agent install")
-		assert.Contains(t, created.Command, "--registration-token-stdin")
-		assert.NotContains(t, created.Command, created.Token)
+		assert.Contains(t, created.Command, "--registration-token")
+		assert.Contains(t, created.Command, created.Token)
+		assert.NotContains(t, created.Command, "--registration-token-stdin")
 
 		code, rows := callJSON[[]hostBody](t, client, server.URL, http.MethodGet, "/api/hosts", nil)
 		require.Equal(t, http.StatusOK, code)

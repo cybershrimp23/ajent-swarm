@@ -87,14 +87,17 @@ separate and cannot authenticate to those APIs.
 2. Sign in to central swarm and open **Global settings → Remote hosts → Add
    host**. Save the displayed registration token; it is shown once, expires
    after one hour, and works exactly once. Only its SHA-256 hash is stored.
-3. Run the displayed command once on the remote host and paste the registration
-   token when prompted:
+3. Copy and run the complete displayed command once on the remote host. It
+   includes the registration token directly:
 
    ```sh
    ajent-swarm agent install \
      --server wss://swarm.example.com/api/agent \
-     --registration-token-stdin
+     --registration-token swr_one_time_secret
    ```
+
+   The token can appear in shell history and the installer's process list until
+   redeemed or expired; treat it as sensitive during that window.
 
    Installation redeems the grant for a separate long-lived host secret, saves
    it in `~/.config/ajent-swarm/agent.json` (directory `0700`, file `0600`),
