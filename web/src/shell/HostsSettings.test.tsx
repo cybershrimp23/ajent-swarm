@@ -27,12 +27,17 @@ describe('HostsSettings', () => {
   })
 
   it('shows one time command', async () => {
-    create.mockResolvedValue({ name: 'laptop', token: 'swa_secret', command: 'ajent-swarm agent' })
+    create.mockResolvedValue({
+      name: 'laptop',
+      token: 'swr_once',
+      command: 'ajent-swarm agent install',
+      expiresAt: '2026-12-23T17:00:00Z',
+    })
     render(<HostsSettings />)
     await userEvent.type(screen.getByLabelText('Host name'), 'laptop')
     await userEvent.click(screen.getByRole('button', { name: 'Add host' }))
-    expect(await screen.findByText('ajent-swarm agent')).toBeInTheDocument()
-    expect(screen.getByText(/shown only once/i)).toBeInTheDocument()
+    expect(await screen.findByText('ajent-swarm agent install')).toBeInTheDocument()
+    expect(screen.getByText(/one-time registration token/i)).toBeInTheDocument()
   })
 
   it('confirms revocation', async () => {

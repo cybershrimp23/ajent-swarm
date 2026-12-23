@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jentfoo/ajent/pkg/ctl"
@@ -48,13 +50,20 @@ type RemoteBackfill struct {
 	State     ctl.State
 	Entries   []session.Entry
 	Watermark uint64
+	Cursor    string
+}
+
+// RemoteTranscriptPage is one bounded read from the connector's transcript.
+type RemoteTranscriptPage struct {
+	Entries []session.Entry
+	Cursor  string
 }
 
 // RemoteControl is one connector-backed control connection.
 type RemoteControl interface {
 	ControlConn
 	Hello() ctl.Hello
-	Transcript(ctx context.Context, head string) ([]session.Entry, error)
+	Transcript(ctx context.Context, head, before string, limit int) (RemoteTranscriptPage, error)
 }
 
 type remoteInstanceKey struct {
@@ -71,9 +80,20 @@ type msgRemoteAttach struct {
 
 type msgRemoteDisconnect struct{ conn RemoteControl }
 
+type msgRemoteEntries struct {
+	before string
+	limit  int
+	reply  chan entriesPage
+}
+
 // AttachRemote registers or reconnects one authenticated remote instance.
 // The connector has already performed backfill on its own filesystem.
 func (m *Manager) AttachRemote(host RemoteHost, inst ctl.Instance, conn RemoteControl, backfill RemoteBackfill) (string, error) {
+	var err error
+	backfill, err = BoundRemoteBackfill(backfill)
+	if err != nil {
+		return "", err
+	}
 	if m.ctx == nil {
 		return "", errors.New("manager is not started")
 	}
@@ -88,7 +108,6 @@ func (m *Manager) AttachRemote(host RemoteHost, inst ctl.Instance, conn RemoteCo
 	m.mu.Lock()
 	publicID := m.remoteIDs[key]
 	if publicID == "" {
-		var err error
 		publicID, err = newRemoteSessionID()
 		if err != nil {
 			m.mu.Unlock()
@@ -157,7 +176,7 @@ func (m *Manager) RestoreRemote(rec RemoteRecord) error {
 	if _, ok := m.actors[actorKey]; ok {
 		return nil
 	}
-	inst := ctl.Instance{SessionID: rec.SessionID, SessionName: rec.SessionName,
+	inst := ctl.Instance{SessionID: rec.NativeID, SessionName: rec.SessionName,
 		Workspace: rec.Workspace, Model: rec.Model, PID: rec.PID,
 		Token: rec.InstanceToken, StartedAt: rec.StartedAt, Oneshot: rec.Oneshot}
 	a := newSessionActor(m, inst)
@@ -256,6 +275,69 @@ func (m *Manager) remoteActor(hostID, nativeID, token string) *sessionActor {
 	return m.actors[actorKey{sessionID: publicID, token: token, hostID: hostID}]
 }
 
+// BoundRemoteBackfill limits registration to the same newest tail an init
+// carries. Older entries load through paged connector RPC on demand.
+func BoundRemoteBackfill(backfill RemoteBackfill) (RemoteBackfill, error) {
+	const maxBackfillBytes = 2 << 20
+	entries := backfill.Entries
+	start := len(entries)
+	used := 0
+	for start > 0 {
+		entry := entries[start-1]
+		encoded, err := json.Marshal(entry)
+		if err != nil {
+			return RemoteBackfill{}, err
+		}
+		// Always keep the newest entry, full fidelity. A single oversized
+		// entry is fetched through history RPC instead of blocking registration.
+		if start < len(entries) && used+len(encoded)+1 > maxBackfillBytes {
+			break
+		}
+		if start == len(entries) && len(encoded)+1 > maxBackfillBytes {
+			start--
+			break
+		}
+		start--
+		used += len(encoded) + 1
+		if start == 0 || used >= maxBackfillBytes || len(entries)-start >= initMaxEntries {
+			break
+		}
+	}
+	backfill.Entries = slices.Clone(entries[start:])
+	if start > 0 {
+		backfill.Cursor = entries[start].ID
+	}
+	return backfill, nil
+}
+
+// PageRemoteTranscript returns one newest-first walk in oldest-first order.
+func PageRemoteTranscript(entries []session.Entry, head, before string, limit int) RemoteTranscriptPage {
+	if head != "" {
+		entries = session.Branch(entries, head)
+	}
+	end := len(entries)
+	if before != "" {
+		end = slices.IndexFunc(entries, func(entry session.Entry) bool { return entry.ID == before })
+		if end < 0 {
+			return RemoteTranscriptPage{Entries: []session.Entry{}}
+		}
+	}
+	start := 0
+	if limit >= 0 {
+		if limit == 0 {
+			limit = 200
+		}
+		limit = min(limit, 500)
+		start = max(0, end-limit)
+	}
+	page := slices.Clone(entries[start:end])
+	var cursor string
+	if start > 0 && len(page) > 0 {
+		cursor = page[0].ID
+	}
+	return RemoteTranscriptPage{Entries: page, Cursor: cursor}
+}
+
 func newRemoteSessionID() (string, error) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -276,7 +358,7 @@ func (a *sessionActor) remoteRun() {
 			a.closeConn()
 			return
 		case <-done:
-			a.drainUpstream()
+			a.drainRemoteUpstream()
 			if a.state != ChildExited {
 				a.closeConn()
 				a.publishChild(ChildReconnecting, "connector connection lost")
@@ -295,9 +377,56 @@ func (a *sessionActor) remoteRun() {
 				}
 				continue
 			}
+			if entries, ok := msg.(msgRemoteEntries); ok {
+				a.handleRemoteEntries(entries)
+				continue
+			}
 			a.handle(msg)
 		}
 	}
+}
+
+func (a *sessionActor) drainRemoteUpstream() {
+	var deferred []actorMsg
+	for {
+		select {
+		case msg := <-a.mailbox:
+			if upstream, ok := msg.(msgUpstream); ok {
+				a.handle(upstream)
+				continue
+			}
+			deferred = append(deferred, msg)
+		default:
+			for _, msg := range deferred {
+				a.mailbox <- msg
+			}
+			return
+		}
+	}
+}
+
+func (a *sessionActor) handleRemoteEntries(msg msgRemoteEntries) {
+	if a.conn == nil {
+		msg.reply <- entriesPage{entries: []ctl.Entry{}, err: notReady()}
+		return
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, backfillWait)
+	defer cancel()
+	head := ""
+	if a.view != nil {
+		head = a.view.head
+	}
+	page, err := a.remoteTranscriptPage(ctx, head, msg.before, msg.limit)
+	if err != nil {
+		msg.reply <- entriesPage{entries: []ctl.Entry{}, err: err}
+		return
+	}
+	out := make([]ctl.Entry, len(page.Entries))
+	for i, entry := range page.Entries {
+		out[i] = ctl.Entry{ID: entry.ID, ParentID: entry.ParentID,
+			Type: string(entry.Type), TS: entry.TS, Data: entry.Data}
+	}
+	msg.reply <- entriesPage{entries: out, cursor: page.Cursor}
 }
 
 func (a *sessionActor) attachRemote(attach msgRemoteAttach) {
@@ -324,16 +453,41 @@ func (a *sessionActor) attachRemote(attach msgRemoteAttach) {
 		return
 	}
 	a.backoff = a.mgr.dialBackoffBase
+	// Existing viewers rebuild before any event from the replacement stream.
+	for _, sub := range a.hub.snapshot() {
+		sub.publishFrame(a.buildInit())
+	}
 	a.flushPending()
 	a.publishChild(ChildOnline, "")
 	attach.reply <- nil
 }
 
 // remoteTranscript reads a tree on the connector host, never centrally.
-func (a *sessionActor) remoteTranscript(ctx context.Context, head string) ([]session.Entry, error) {
+func (a *sessionActor) remoteTranscriptPage(ctx context.Context, head, before string, limit int) (RemoteTranscriptPage, error) {
 	conn, ok := a.conn.(RemoteControl)
 	if !ok || !a.remote {
-		return nil, ErrRemoteUnsupported
+		return RemoteTranscriptPage{}, ErrRemoteUnsupported
 	}
-	return conn.Transcript(ctx, head)
+	return conn.Transcript(ctx, head, before, limit)
+}
+
+func (a *sessionActor) remoteTranscript(ctx context.Context, head string) ([]session.Entry, error) {
+	var pages [][]session.Entry
+	before := ""
+	for {
+		page, err := a.remoteTranscriptPage(ctx, head, before, 500)
+		if err != nil {
+			return nil, err
+		}
+		pages = append(pages, page.Entries)
+		if page.Cursor == "" {
+			break
+		}
+		before = page.Cursor
+	}
+	var entries []session.Entry
+	for i := len(pages) - 1; i >= 0; i-- {
+		entries = append(entries, pages[i]...)
+	}
+	return entries, nil
 }

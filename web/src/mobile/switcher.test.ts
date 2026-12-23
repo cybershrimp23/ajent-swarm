@@ -42,6 +42,8 @@ function row(overrides: Partial<SwitcherRow> = {}): SwitcherRow {
     reason: '',
     queued: 0,
     checkOff: false,
+    state: 'online',
+    spawnedBy: 'swarm',
     ...overrides,
   }
 }

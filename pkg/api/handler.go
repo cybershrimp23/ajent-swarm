@@ -82,6 +82,7 @@ func Handler(cfg Config) http.Handler {
 		{http.MethodGet, "/api/stream", srv.handleStream},
 		{http.MethodGet, "/api/hosts", srv.handleHostList},
 		{http.MethodPost, "/api/hosts", srv.handleHostCreate},
+		{http.MethodPost, "/api/hosts/registration", srv.handleRegistrationCreate},
 		{http.MethodDelete, "/api/hosts/{id}", srv.handleHostDelete},
 		{http.MethodGet, "/api/sessions", srv.handleSessionList},
 		{http.MethodPost, "/api/sessions", srv.handleLaunch},
@@ -172,6 +173,7 @@ func Handler(cfg Config) http.Handler {
 	if cfg.Remote != nil {
 		root.Handle(remote.Path, cfg.Remote)
 	}
+	root.HandleFunc(remote.RegistrationPath, srv.handleRegistrationRedeem)
 	root.Handle("/api/", cfg.Auth.Middleware(exemptFromAuth)(apiMux))
 	root.Handle("/", web.Handler())
 

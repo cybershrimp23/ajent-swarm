@@ -25,6 +25,7 @@ import { useLongPress } from './useLongPress'
 import { useOverlayBack } from '../ui/useOverlayBack'
 import { groupSwitcherRows } from './switcher'
 import type { SwitcherRow } from './switcher'
+import type { SessionGrouping } from '../workspace/sessionGrouping'
 
 // SwitcherRows renders the launcher's touch rows grouped under the shared rail
 // headings plus the Recent tail: the name, status and queued-count badges on
@@ -44,9 +45,11 @@ import type { SwitcherRow } from './switcher'
 export function SwitcherRows({
   rows,
   onOpen,
+  grouping = 'none',
 }: {
   rows: SwitcherRow[]
   onOpen: (row: SwitcherRow) => void
+  grouping?: SessionGrouping
 }) {
   // the row itself, not its id, so a listing refresh can never crash the
   // editor with a lookup miss
@@ -70,7 +73,7 @@ export function SwitcherRows({
   if (rows.length === 0) {
     return <p className="muted rows-empty">No sessions yet. Launch one below.</p>
   }
-  const sections = groupSwitcherRows(rows)
+  const sections = groupSwitcherRows(rows, grouping)
   return (
     <>
       <div className="switcher-rows" role="list">

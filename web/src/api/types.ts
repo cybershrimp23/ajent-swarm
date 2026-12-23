@@ -326,6 +326,7 @@ export interface RemoteHostCreated {
   name: string
   token: string
   command: string
+  expiresAt: string
 }
 
 // MeReply is GET /api/me for an authenticated principal.

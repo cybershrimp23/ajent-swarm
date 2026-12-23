@@ -25,13 +25,18 @@ Feedback is welcome. Please open issues if you have any suggestions or comments.
 
 ## Install
 
-Build once and copy the static binary into a user-writable directory on `PATH`, no root required. There are no runtime dependencies beyond ajent itself:
+Build and install the binary into `~/.local/bin/ajent-swarm`, no root required:
 
 ```sh
-make release             # dist/ajent-swarm-<os>-<arch>, statically linked
-install -m 0755 dist/ajent-swarm-$(uname -s | tr A-Z a-z)-$(uname -m | sed s/x86_64/amd64/) \
-  ~/.local/bin/ajent-swarm
+make install
 ```
+
+The installed binary is **`~/.local/bin/ajent-swarm`**. To choose another
+location, set `INSTALL_DIR`, for example `make install INSTALL_DIR="$HOME/bin"`.
+There are no runtime dependencies beyond ajent itself.
+
+For static binaries for all supported platforms instead, run `make release`;
+they are written to `dist/ajent-swarm-<os>-<arch>`.
 
 If `~/.local/bin` is not on your `PATH` yet, add it:
 
@@ -39,14 +44,14 @@ If `~/.local/bin` is not on your `PATH` yet, add it:
 printf 'export PATH="$HOME/.local/bin:$PATH"\n' >> ~/.profile && . ~/.profile
 ```
 
-Upgrades are the same steps with the service stopped (`ajent-swarm stop`). State carries over untouched.
+Upgrades use `make install` again with the service stopped (`ajent-swarm stop`). State carries over untouched.
 
 ### Getting started
 
 For those that would prefer to try `swarm` rather than read the docs:
 
 1. Get ajent working in a terminal first, including at least one conversation with your model of choice. Swarm supervises and drives ajent, it does not configure providers for you.
-2. Build and install swarm as shown above, or just run `./bin/ajent-swarm` from this repo after `make build`.
+2. Run `make install`, then use `ajent-swarm` from `~/.local/bin`. For a development build without installing, run `./bin/ajent-swarm` after `make build`.
 3. Open `http://127.0.0.1:8282` in a browser. The first visit shows a bootstrap form to set your login password (loopback only). Sign in with your unix username.
 4. Launch a session from the launcher and type into it like you would in the terminal. Prompts, approvals and mode changes all happen in the browser, while the agent runs headless on the host.
 5. When things look good, switch to daemon mode and leave it running:
@@ -80,15 +85,34 @@ separate and cannot authenticate to those APIs.
    swarm on loopback. Use a valid certificate and do not expose plain HTTP
    remotely. Plain `ws://` is accepted only for loopback development.
 2. Sign in to central swarm and open **Global settings → Remote hosts → Add
-   host**. Save the displayed token; it is shown once and only its SHA-256
-   hash is stored centrally.
-3. Run the displayed command on the remote host and paste the token when
-   prompted. Alternatively, set `AJENT_SWARM_HOST_TOKEN` in a protected
-   environment file. The connector command is:
+   host**. Save the displayed registration token; it is shown once, expires
+   after one hour, and works exactly once. Only its SHA-256 hash is stored.
+3. Run the displayed command once on the remote host and paste the registration
+   token when prompted:
 
    ```sh
-   ajent-swarm agent --server wss://swarm.example.com/api/agent --token-stdin
+   ajent-swarm agent install \
+     --server wss://swarm.example.com/api/agent \
+     --registration-token-stdin
    ```
+
+   Installation redeems the grant for a separate long-lived host secret, saves
+   it in `~/.config/ajent-swarm/agent.json` (directory `0700`, file `0600`),
+   and enables `ajent-swarm-agent.service` with `systemctl --user`. Later starts
+   and reboots need no token. If the response is lost or the grant expires, ask
+   the central user for a new registration token; replay is deliberately refused.
+
+   Manage the connector with:
+
+   ```sh
+   systemctl --user status ajent-swarm-agent
+   systemctl --user restart ajent-swarm-agent
+   journalctl --user -u ajent-swarm-agent
+   ```
+
+   For a manual foreground setup instead, `ajent-swarm agent --config
+   ~/.config/ajent-swarm/agent.json` uses the saved identity. Explicit
+   `--server` and `--token` flags remain available for custom deployments.
 
 4. Start `ajent --serve` normally on that host. The connector discovers it,
    performs transcript backfill locally, and registers it centrally. Remote
@@ -107,6 +131,62 @@ Operations that would otherwise execute or read files on the central host are
 explicitly refused for remote sessions.
 
 For offline enrollment while the central service is stopped,
-`ajent-swarm add-host --name laptop` prints a one-time token. The authenticated
-UI is the normal administration path.
+`ajent-swarm add-host --name laptop` prints a one-time, one-hour registration
+token. The authenticated UI is the normal administration path.
+
+### Session grouping
+
+The desktop session grid and mobile switcher have a **Group by** selector:
+**None**, **Host**, **State**, **Existing group**, or **Host → State**. These
+are visual headings only; they do not change the persistent manual groups
+created by dragging sessions together. State headings use `online`,
+`reconnecting`, `exited`, and `gone`, and local sessions appear under **This
+host**.
+
+### HAProxy and Docker
+
+Both the browser stream (`/api/stream`) and connector stream (`/api/agent`) use
+WebSockets. HAProxy must forward the upgrade to the swarm port and allow long
+lived connections; a configuration that only proxies ordinary HTTP requests is
+not sufficient. For example:
+
+```haproxy
+frontend swarm_https
+    bind *:443 ssl crt /etc/haproxy/certs/swarm.internal.pem
+    default_backend swarm
+
+backend swarm
+    option httpchk GET /api/me
+    timeout server 1h
+    timeout tunnel 1h
+    server swarm-1 127.0.0.1:8282 check
+```
+
+Apply the same long `timeout tunnel`/`timeout server` policy to the frontend
+and defaults sections as appropriate for the existing configuration. Keep the
+application heartbeats enabled; they detect stale connections. If HAProxy logs
+show rejected upgrades, verify its WebSocket support and that no middleware is
+buffering or limiting request bodies. Registration history is bounded, but an
+individual large transcript payload can still require a higher proxy limit.
+
+Persist the central state directory across container replacement. In the
+example layout below, `/home/containers/.ajent/swarm` is inside the container,
+so `/home/containers/.ajent` or a narrower `/home/containers/.ajent/swarm` must
+be a named volume or bind mount:
+
+```yaml
+services:
+  ajent-swarm:
+    volumes:
+      - swarm-state:/home/containers/.ajent/swarm
+volumes:
+  swarm-state:
+```
+
+Without that mount, restarts recreate `swarm.db`: the UI returns to bootstrap,
+and previously issued host tokens no longer exist. In request logs, HTTP 503
+means `bootstrap_required`, HTTP 401 means missing/invalid user login, and
+`status=0` on `/api/stream` or `/api/agent` means the WebSocket upgraded and
+the log line was written when that connection closed. Check the corresponding
+connector/server warning for the actual close reason.
 

@@ -10,8 +10,9 @@ import (
 )
 
 const (
-	Protocol = 1
-	Path     = "/api/agent"
+	Protocol         = 1
+	Path             = "/api/agent"
+	RegistrationPath = "/api/agent/register"
 
 	TypeHello           = "hello"
 	TypeWelcome         = "welcome"
@@ -48,6 +49,7 @@ type Frame struct {
 	Backfill   *Backfill          `json:"backfill,omitempty"`
 	Transcript *TranscriptRequest `json:"transcript,omitempty"`
 	Entries    []session.Entry    `json:"entries,omitempty"`
+	Cursor     string             `json:"cursor,omitempty"`
 	Reason     string             `json:"reason,omitempty"`
 }
 
@@ -56,10 +58,13 @@ type Backfill struct {
 	State     ctl.State       `json:"state"`
 	Entries   []session.Entry `json:"entries"`
 	Watermark uint64          `json:"watermark"`
+	Cursor    string          `json:"cursor,omitempty"`
 }
 
 // TranscriptRequest asks the connector to read the remote session's tree.
 // Head is empty for a full tree, otherwise only that branch is returned.
 type TranscriptRequest struct {
-	Head string `json:"head,omitempty"`
+	Head   string `json:"head,omitempty"`
+	Before string `json:"before,omitempty"`
+	Limit  int    `json:"limit,omitempty"`
 }

@@ -147,6 +147,46 @@ describe('SessionsHome', () => {
     return card.querySelector('.chips') as HTMLElement
   }
 
+  it('groups cards by host and state', async () => {
+    sessionsReply = [
+      session({ sessionId: 'local' }),
+      session({
+        sessionId: 'remote',
+        spawnedBy: 'remote',
+        hostName: 'laptop',
+        state: ChildState.Reconnecting,
+      }),
+    ]
+    renderHome()
+    await screen.findByText('local')
+    await userEvent.selectOptions(screen.getByLabelText('Group sessions by'), 'host-state')
+    expect(screen.getByRole('heading', { name: 'This host · Online (1)' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'laptop · Reconnecting (1)' })).toBeInTheDocument()
+  })
+
+  it('shift selection follows grouped visual order', async () => {
+    sessionsReply = [
+      session({ sessionId: 'local-a', title: 'local-a' }),
+      session({
+        sessionId: 'remote',
+        title: 'remote',
+        spawnedBy: 'remote',
+        hostId: 'host-r',
+        hostName: 'remote',
+      }),
+      session({ sessionId: 'local-b', title: 'local-b' }),
+    ]
+    renderHome()
+    await screen.findByText('local-a')
+    await userEvent.selectOptions(screen.getByLabelText('Group sessions by'), 'host-state')
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Select local-a for tiling' }))
+    await userEvent.keyboard('{Shift>}')
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Select local-b for tiling' }))
+    await userEvent.keyboard('{/Shift}')
+    expect(screen.getByRole('checkbox', { name: 'Select local-b for tiling' })).toBeChecked()
+    expect(screen.getByRole('checkbox', { name: 'Select remote for tiling' })).not.toBeChecked()
+  })
+
   it('titles the tab after the route', () => {
     renderHome()
 

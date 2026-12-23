@@ -228,19 +228,30 @@ func (s *socket) readLoop() {
 	s.ws.SetReadLimit(maxFrameBytes)
 	_ = s.ws.SetReadDeadline(time.Now().Add(pongWait))
 	s.ws.SetPongHandler(func(string) error { return s.ws.SetReadDeadline(time.Now().Add(pongWait)) })
-	go s.pingLoop()
 
 	var first Frame
 	if err := s.ws.ReadJSON(&first); err != nil {
+		s.fail(err)
+		s.server.log.Warn("connector hello read failed", "host", s.host.ID, "err", err)
 		return
 	}
 	if err := s.register(first); err != nil {
+		native := ""
+		if first.Instance != nil {
+			native = first.Instance.SessionID
+		}
+		s.server.log.Warn("connector registration failed", "host", s.host.ID,
+			"native", native, "err", err)
 		_ = s.write(Frame{Type: TypeError, Error: ctl.Errf(ctl.CodeBadRequest, "%v", err)})
 		return
 	}
+	go s.pingLoop()
 	for {
 		var frame Frame
 		if err := s.ws.ReadJSON(&frame); err != nil {
+			s.fail(err)
+			s.server.log.Debug("connector read ended", "host", s.host.ID,
+				"native", s.nativeID, "err", err)
 			return
 		}
 		_ = s.ws.SetReadDeadline(time.Now().Add(pongWait))
@@ -258,6 +269,8 @@ func (s *socket) readLoop() {
 					if err := s.persist(s.ctx, true, false); err != nil {
 						s.server.log.Warn("remote exit not persisted", "host", s.host.ID, "err", err)
 					}
+					s.server.fleet.RemoveRemote(s.host.ID, s.nativeID, s.token)
+					return
 				}
 			}
 		case TypeReply, TypeTranscriptReply:
@@ -323,7 +336,8 @@ func (s *socket) register(frame Frame) error {
 	control := newSControl(s)
 	publicID, err := s.server.fleet.AttachRemote(fleet.RemoteHost{ID: s.host.ID, Name: s.host.Name}, inst,
 		control, fleet.RemoteBackfill{State: frame.Backfill.State,
-			Entries: frame.Backfill.Entries, Watermark: frame.Backfill.Watermark})
+			Entries: frame.Backfill.Entries, Watermark: frame.Backfill.Watermark,
+			Cursor: frame.Backfill.Cursor})
 	if err != nil {
 		return err
 	}
@@ -464,6 +478,14 @@ func (s *socket) write(frame Frame) error {
 
 func (s *socket) Close()                { s.finish() }
 func (s *socket) Done() <-chan struct{} { return s.done }
+func (s *socket) fail(err error) {
+	s.errMu.Lock()
+	defer s.errMu.Unlock()
+	if s.err == nil {
+		s.err = err
+	}
+}
+
 func (s *socket) Err() error {
 	s.errMu.Lock()
 	defer s.errMu.Unlock()
@@ -604,16 +626,16 @@ func (c *scontrol) Call(ctx context.Context, method string, params, out any) (ui
 func (c *scontrol) Backfill(context.Context) (ctl.State, []session.Entry, uint64, error) {
 	return ctl.State{}, nil, 0, errors.New("remote backfill must be supplied by the connector")
 }
-func (c *scontrol) Transcript(ctx context.Context, head string) ([]session.Entry, error) {
-	raw, _ := json.Marshal(TranscriptRequest{Head: head})
+func (c *scontrol) Transcript(ctx context.Context, head, before string, limit int) (fleet.RemoteTranscriptPage, error) {
+	raw, _ := json.Marshal(TranscriptRequest{Head: head, Before: before, Limit: limit})
 	reply, err := c.socket.roundTrip(ctx, Frame{Type: TypeTranscript, Params: raw})
 	if err != nil {
-		return nil, err
+		return fleet.RemoteTranscriptPage{}, err
 	}
 	if reply.Error != nil {
-		return nil, reply.Error
+		return fleet.RemoteTranscriptPage{}, reply.Error
 	}
-	return reply.Entries, nil
+	return fleet.RemoteTranscriptPage{Entries: reply.Entries, Cursor: reply.Cursor}, nil
 }
 
 func decodeResult(raw json.RawMessage, out any) error {

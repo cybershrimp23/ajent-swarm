@@ -105,6 +105,9 @@ func serve(opts Options, stderr io.Writer) int {
 	if _, err = st.DeleteExpiredSessions(ctx, time.Now()); err != nil {
 		return fail(err)
 	}
+	if _, err = st.DeleteExpiredRegistrationTokens(ctx, time.Now()); err != nil {
+		return fail(err)
+	}
 
 	if err = checkControlEnabled(); err != nil {
 		return fail(err)

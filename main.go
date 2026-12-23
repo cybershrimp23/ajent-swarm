@@ -29,6 +29,9 @@ func run(argv []string, stdout, stderr io.Writer) int {
 		case cmdStatus:
 			return lifecycleRun(cmdStatus, app.Status, argv[1:], stdout, stderr)
 		case "agent":
+			if len(argv) > 1 && argv[1] == "install" {
+				return agentInstallRun(argv[2:], os.Stdin, os.Stdout, stderr)
+			}
 			return agentRun(argv[1:], os.Stdin, stderr)
 		case "add-host":
 			return addHostRun(argv[1:], stdout, stderr)

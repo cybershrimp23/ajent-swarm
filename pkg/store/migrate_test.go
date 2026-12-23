@@ -65,7 +65,11 @@ func TestMigrate(t *testing.T) {
 			versions = append(versions, version)
 		}
 		require.NoError(t, rows.Err())
-		assert.Equal(t, []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}, versions)
+		assert.Equal(t, []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, versions)
+		tables, err := tableNames(t, st)
+		require.NoError(t, err)
+		assert.Contains(t, tables, "remote_hosts")
+		assert.Contains(t, tables, "registration_tokens")
 
 		u, err := st.User(ctx, "jent")
 		require.NoError(t, err)

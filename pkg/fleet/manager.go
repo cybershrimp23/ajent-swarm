@@ -755,6 +755,15 @@ func (m *Manager) Entries(ctx context.Context, sessionID, before string, limit i
 	if a == nil {
 		return nil, "", ErrUnknownSession
 	}
+	if a.remote {
+		page, err := mailboxCall(ctx, a, func(reply chan entriesPage) actorMsg {
+			return msgRemoteEntries{before: before, limit: limit, reply: reply}
+		})
+		if err != nil {
+			return nil, "", err
+		}
+		return page.entries, page.cursor, page.err
+	}
 	page, err := mailboxCall(ctx, a, func(reply chan entriesPage) actorMsg {
 		return msgEntries{before: before, limit: limit, reply: reply}
 	})
@@ -969,7 +978,15 @@ func ProviderOf(model string) string {
 // providerTouches reports whether a fact keyed by one provider applies to
 // another's gate.
 func providerTouches(key, provider string) bool {
-	return key == "" || provider == "" || key == provider
+	keyHost, keyProvider, keyRemote := strings.Cut(key, "\x00")
+	gateHost, gateProvider, gateRemote := strings.Cut(provider, "\x00")
+	if !keyRemote && !gateRemote {
+		return key == "" || provider == "" || key == provider
+	}
+	if keyRemote != gateRemote || keyHost != gateHost {
+		return false
+	}
+	return keyProvider == "" || gateProvider == "" || keyProvider == gateProvider
 }
 
 // ProviderBusyAt reports the newest agent activity among sessions sharing one

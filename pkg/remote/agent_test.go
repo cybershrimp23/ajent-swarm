@@ -3,6 +3,7 @@ package remote
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http/httptest"
 	"os"
@@ -20,11 +21,20 @@ import (
 	"github.com/jentfoo/ajent-swarm/pkg/store"
 	"github.com/jentfoo/ajent-swarm/pkg/testutil"
 	"github.com/jentfoo/ajent/pkg/ctl"
+	"github.com/jentfoo/ajent/pkg/session"
 )
 
 func TestAgentEndToEnd(t *testing.T) {
 	home := testutil.IsolateHome(t)
-	stub := fleettest.New(t, home, fleettest.Options{SessionID: "01AGENTENDTOEND0001", Token: "agent-token"})
+	entries := make([]session.Entry, 450)
+	for i := range entries {
+		entries[i] = session.Entry{ID: fmt.Sprintf("entry-%03d", i), Type: session.TypeNotice,
+			TS: int64(i + 1), Data: json.RawMessage(fmt.Sprintf(`{"text":%q}`, fmt.Sprintf("entry-%03d", i)))}
+		if i > 0 {
+			entries[i].ParentID = entries[i-1].ID
+		}
+	}
+	stub := fleettest.New(t, home, fleettest.Options{SessionID: "01AGENTENDTOEND0001", Token: "agent-token", Entries: entries})
 	stub.WriteRegistry(t, os.Getpid(), time.Now())
 
 	st, err := store.Open(filepath.Join(t.TempDir(), store.FileName))
@@ -87,6 +97,23 @@ func TestAgentEndToEnd(t *testing.T) {
 		return false
 	}, 2*time.Second, 10*time.Millisecond)
 
+	// Older history is fetched in bounded pages from the connector, oldest
+	// first within each page, with full-fidelity entry payloads.
+	var history []ctl.Entry
+	before := ""
+	for {
+		page, cursor, err := mgr.Entries(t.Context(), publicID, before, 100)
+		require.NoError(t, err)
+		history = append(page, history...)
+		if cursor == "" {
+			break
+		}
+		before = cursor
+	}
+	require.Len(t, history, len(entries))
+	assert.Equal(t, entries[0].ID, history[0].ID)
+	assert.Equal(t, entries[len(entries)-1].ID, history[len(history)-1].ID)
+
 	// Rewind's transcript tree is read by the connector, not central disk.
 	candidates, err := mgr.Candidates(t.Context(), publicID)
 	require.NoError(t, err)
@@ -103,4 +130,39 @@ func TestAgentEndToEnd(t *testing.T) {
 			return false
 		}
 	}, 2*time.Second, 10*time.Millisecond)
+
+	// Native socket loss closes the central connector too. The agent then
+	// redials, backfills again, and resumes event delivery on the same public ID.
+	stub.DropConns()
+	require.Eventually(t, func() bool {
+		rows := mgr.Sessions()
+		return len(rows) == 1 && rows[0].State == fleet.ChildReconnecting
+	}, 3*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		rows := mgr.Sessions()
+		return len(rows) == 1 && rows[0].SessionID == publicID && rows[0].State == fleet.ChildOnline
+	}, 3*time.Second, 10*time.Millisecond)
+	stub.Broadcast(ctl.EventNotice, ctl.NoticeData{Text: "after reconnect", Level: "info"})
+	require.Eventually(t, func() bool {
+		for {
+			select {
+			case raw := <-frames:
+				var frame fleet.EventFrame
+				if json.Unmarshal(raw, &frame) == nil && frame.Event.Name == ctl.EventNotice {
+					var notice ctl.NoticeData
+					_ = frame.Event.Decode(&notice)
+					if notice.Text == "after reconnect" {
+						return true
+					}
+				}
+			default:
+				return false
+			}
+		}
+	}, 3*time.Second, 10*time.Millisecond)
+
+	// A clean native exit is forwarded before socket teardown and removes the
+	// remote registration rather than leaving it reconnecting forever.
+	stub.Exit("done")
+	require.Eventually(t, func() bool { return len(mgr.Sessions()) == 0 }, 3*time.Second, 10*time.Millisecond)
 }

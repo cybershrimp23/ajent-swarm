@@ -15,6 +15,8 @@ import { SwitcherRows } from './SwitcherRows'
 import { switcherRoute, type SwitcherRow } from './switcher'
 import { usePullToRefresh } from './usePullToRefresh'
 import { useSwitcherRows } from './useSwitcherRows'
+import { SessionGroupingSelect } from '../workspace/SessionGroupingSelect'
+import type { SessionGrouping } from '../workspace/sessionGrouping'
 
 // MobileHome is the launcher and switcher: the new-session launcher on top,
 // then the grouped live session rows (section headings included), then links
@@ -25,6 +27,7 @@ export default function MobileHome() {
   const rows = useSwitcherRows()
   const { refreshSessions } = useSwarm()
   const facts = useLaunchFacts()
+  const [grouping, setGrouping] = useState<SessionGrouping>('none')
 
   // pull-to-refresh re-reads both listings in parallel, each keeps its own
   // error story, so a refusal only means stale rows until the next poll. The
@@ -44,7 +47,8 @@ export default function MobileHome() {
       <NewSessionSection facts={facts} />
 
       <section aria-label="Live sessions">
-        <SwitcherRows rows={rows} onOpen={open} />
+        <SessionGroupingSelect value={grouping} onChange={setGrouping} />
+        <SwitcherRows rows={rows} onOpen={open} grouping={grouping} />
       </section>
 
       <nav className="mobile-links" aria-label="More">

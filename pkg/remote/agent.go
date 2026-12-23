@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/jentfoo/ajent-swarm/pkg/fleet"
 	"github.com/jentfoo/ajent/pkg/client"
 	"github.com/jentfoo/ajent/pkg/ctl"
 	"github.com/jentfoo/ajent/pkg/session"
@@ -40,6 +41,7 @@ type Agent struct {
 
 	mu      sync.Mutex
 	running map[string]context.CancelFunc
+	latest  map[string]ctl.Instance
 }
 
 // NewAgent validates connector configuration.
@@ -66,7 +68,8 @@ func NewAgent(opts AgentOptions) (*Agent, error) {
 	if opts.Dialer == nil {
 		opts.Dialer = &websocket.Dialer{HandshakeTimeout: 15 * time.Second, TLSClientConfig: opts.TLSConfig}
 	}
-	return &Agent{opts: opts, log: opts.Log, running: make(map[string]context.CancelFunc)}, nil
+	return &Agent{opts: opts, log: opts.Log, running: make(map[string]context.CancelFunc),
+		latest: make(map[string]ctl.Instance)}, nil
 }
 
 // Run discovers sessions until ctx is cancelled.
@@ -99,6 +102,7 @@ func (a *Agent) sync(ctx context.Context) error {
 		key := inst.SessionID + "\x00" + inst.Token
 		live[key] = struct{}{}
 		a.mu.Lock()
+		a.latest[key] = inst
 		_, ok := a.running[key]
 		if !ok {
 			runCtx, cancel := context.WithCancel(ctx)
@@ -114,6 +118,7 @@ func (a *Agent) sync(ctx context.Context) error {
 		if _, ok := live[key]; !ok {
 			cancel()
 			delete(a.running, key)
+			delete(a.latest, key)
 		}
 	}
 	a.mu.Unlock()
@@ -121,18 +126,33 @@ func (a *Agent) sync(ctx context.Context) error {
 }
 
 func (a *Agent) runInstance(ctx context.Context, key string, inst ctl.Instance) {
-	// Keep the cancellation registered while disconnected so sync does not
-	// start a duplicate runner; the next discovery pass reuses this runner.
+	defer func() {
+		a.mu.Lock()
+		delete(a.running, key)
+		delete(a.latest, key)
+		a.mu.Unlock()
+	}()
 	backoff := 500 * time.Millisecond
 	for ctx.Err() == nil {
-		err := a.connect(ctx, inst)
+		a.mu.Lock()
+		if latest, ok := a.latest[key]; ok {
+			inst = latest
+		}
+		a.mu.Unlock()
+		connectedAt, err := a.connect(ctx, inst)
 		if ctx.Err() != nil {
+			return
+		}
+		if errors.Is(err, errRemoteSessionExited) {
 			return
 		}
 		if err != nil {
 			a.log.Warn("connector disconnected", "session", inst.SessionID, "err", err)
 		} else {
 			a.log.Info("connector disconnected", "session", inst.SessionID)
+		}
+		if !connectedAt.IsZero() && time.Since(connectedAt) >= time.Minute {
+			backoff = 500 * time.Millisecond
 		}
 		delay := backoff + time.Duration(rand.Int64N(int64(backoff/2+1)))
 		timer := time.NewTimer(delay)
@@ -146,29 +166,45 @@ func (a *Agent) runInstance(ctx context.Context, key string, inst ctl.Instance) 
 	}
 }
 
-func (a *Agent) connect(ctx context.Context, inst ctl.Instance) error {
+var errRemoteSessionExited = errors.New("remote session already exited")
+
+func (a *Agent) connect(ctx context.Context, inst ctl.Instance) (time.Time, error) {
 	conn, hello, err := client.Dial(inst.Socket)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	defer conn.Close()
 	connCtx, connCancel := context.WithCancel(ctx)
 	defer connCancel()
 	events := make(chan ctl.Event, 256)
-	go conn.Serve(func(ev ctl.Event) {
-		select {
-		case events <- ev:
-		case <-connCtx.Done():
-		default:
-			connCancel() // fail open: a slow connector reconnects, ajent never wedges
-			conn.Close()
-		}
-	})
+	nativeDone := make(chan error, 1)
+	nativeExited := make(chan struct{})
+	go func() {
+		conn.Serve(func(ev ctl.Event) {
+			if ev.Name == ctl.EventSessionExit {
+				close(nativeExited)
+			}
+			select {
+			case events <- ev:
+			case <-connCtx.Done():
+			default:
+				connCancel() // fail open: a slow connector reconnects, ajent never wedges
+				conn.Close()
+			}
+		})
+		nativeDone <- conn.Err()
+	}()
 	backfillCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	snap, entries, watermark, err := conn.Backfill(backfillCtx)
 	cancel()
 	if err != nil {
-		return err
+		return time.Time{}, err
+	}
+	bounded, err := fleet.BoundRemoteBackfill(fleet.RemoteBackfill{
+		State: snap, Entries: entries, Watermark: watermark,
+	})
+	if err != nil {
+		return time.Time{}, fmt.Errorf("bound registration backfill: %w", err)
 	}
 	header := http.Header{"Authorization": []string{"Bearer " + a.opts.Token}}
 	ws, response, err := a.opts.Dialer.DialContext(ctx, a.opts.Server, header)
@@ -176,32 +212,43 @@ func (a *Agent) connect(ctx context.Context, inst ctl.Instance) error {
 		_ = response.Body.Close()
 	}
 	if err != nil {
-		return fmt.Errorf("connect central swarm: %w", err)
+		return time.Time{}, fmt.Errorf("connect central swarm: %w", err)
 	}
 	defer func() { _ = ws.Close() }()
 	ws.SetReadLimit(maxFrameBytes)
 	_ = ws.SetReadDeadline(time.Now().Add(45 * time.Second))
-	defer func() { _ = ws.SetReadDeadline(time.Time{}) }()
 	transcriptPath := hello.TranscriptPath
 	inst.Socket = ""          // never advertise a remote path to the central host
 	hello.TranscriptPath = "" // transcript bytes cross only through explicit RPC
 	_ = ws.SetWriteDeadline(time.Now().Add(writeWait))
 	if err = ws.WriteJSON(Frame{Type: TypeHello, Protocol: Protocol, Instance: &inst, Hello: &hello,
-		Backfill: &Backfill{State: snap, Entries: entries, Watermark: watermark}}); err != nil {
-		return err
+		Backfill: &Backfill{State: bounded.State, Entries: bounded.Entries,
+			Watermark: bounded.Watermark, Cursor: bounded.Cursor}}); err != nil {
+		return time.Time{}, fmt.Errorf("write registration backfill (%d entries): %w", len(bounded.Entries), err)
 	}
-	var registered Frame
-	if err = ws.ReadJSON(&registered); err != nil {
-		return err
+	for {
+		var registered Frame
+		if err = ws.ReadJSON(&registered); err != nil {
+			return time.Time{}, fmt.Errorf("read registration reply: %w", err)
+		}
+		if registered.Type == TypePing {
+			_ = ws.WriteJSON(Frame{Type: TypePong})
+			continue
+		}
+		if registered.Type == TypeError && registered.Error != nil {
+			if strings.Contains(registered.Error.Message, errRemoteSessionExited.Error()) {
+				return time.Time{}, errRemoteSessionExited
+			}
+			return time.Time{}, errors.New(registered.Error.Message)
+		}
+		if registered.Type != TypeRegistered || registered.SessionID == "" {
+			return time.Time{}, errors.New("central swarm refused connector registration")
+		}
+		a.log.Info("remote session registered", "session", registered.SessionID, "native", inst.SessionID)
+		break
 	}
-	if registered.Type == TypeError && registered.Error != nil {
-		return errors.New(registered.Error.Message)
-	}
-	if registered.Type != TypeRegistered || registered.SessionID == "" {
-		return errors.New("central swarm refused connector registration")
-	}
-	a.log.Info("remote session registered", "session", registered.SessionID, "native", inst.SessionID)
 
+	connectedAt := time.Now()
 	writeMu := &sync.Mutex{}
 	write := func(frame Frame) error {
 		writeMu.Lock()
@@ -209,61 +256,110 @@ func (a *Agent) connect(ctx context.Context, inst ctl.Instance) error {
 		_ = ws.SetWriteDeadline(time.Now().Add(writeWait))
 		return ws.WriteJSON(frame)
 	}
+	type readResult struct {
+		frame Frame
+		err   error
+	}
+	incoming := make(chan readResult, 16)
+	go func() {
+		for {
+			var frame Frame
+			err := ws.ReadJSON(&frame)
+			select {
+			case incoming <- readResult{frame: frame, err: err}:
+			case <-connCtx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
 	forwardDone := make(chan struct{})
-	forwardStop := make(chan struct{})
+	forwardErr := make(chan error, 1)
+	forwardExited := make(chan struct{})
 	go func() {
 		defer close(forwardDone)
 		for {
 			select {
 			case <-connCtx.Done():
 				return
-			case <-forwardStop:
-				return
-			case ev, ok := <-events:
-				if !ok {
-					return
-				}
-				if write(Frame{Type: TypeEvent, Event: &ev}) != nil {
+			case ev := <-events:
+				if err := write(Frame{Type: TypeEvent, Event: &ev}); err != nil {
+					forwardErr <- fmt.Errorf("forward %s: %w", ev.Name, err)
 					_ = ws.Close()
 					return
 				}
 				if ev.Name == ctl.EventSessionExit {
-					_ = write(Frame{Type: TypeUnregister})
+					close(forwardExited)
+					if err := write(Frame{Type: TypeUnregister}); err != nil {
+						forwardErr <- err
+					}
 					return
 				}
 			}
 		}
 	}()
 	defer func() {
-		close(forwardStop)
+		connCancel()
 		_ = ws.Close()
 		<-forwardDone
 	}()
 
 	for {
-		var frame Frame
-		if err := ws.ReadJSON(&frame); err != nil {
-			if errors.Is(err, io.EOF) || ctx.Err() != nil {
-				return nil
+		select {
+		case <-ctx.Done():
+			return connectedAt, nil
+		case err := <-nativeDone:
+			select {
+			case <-forwardExited:
+				return connectedAt, nil
+			case <-nativeExited:
+				// The exit event was decoded but its forwarder may still be
+				// writing. Give that ordered write a brief chance to finish.
+				select {
+				case <-forwardExited:
+					return connectedAt, nil
+				case <-time.After(5 * time.Second):
+					return time.Time{}, errors.New("local ajent exited before its exit event was forwarded")
+				case err := <-forwardErr:
+					return time.Time{}, err
+				}
+			default:
 			}
-			return err
-		}
-		_ = ws.SetReadDeadline(time.Now().Add(pongWait))
-		switch frame.Type {
-		case TypeCall:
-			go a.answerCall(connCtx, conn, write, frame)
-		case TypeTranscript:
-			go a.answerTranscript(connCtx, transcriptPath, write, frame)
-		case TypePing:
-			_ = write(Frame{Type: TypePong})
-		case TypePong:
-		case TypeError:
-			if frame.Error != nil {
-				a.log.Warn("central connector error", "err", frame.Error.Message)
+			if err == nil {
+				err = io.EOF
 			}
-		default:
-			_ = write(Frame{Type: TypeError, ID: frame.ID,
-				Error: ctl.Errf(ctl.CodeBadRequest, "unknown central frame %q", frame.Type)})
+			return time.Time{}, fmt.Errorf("local ajent control socket closed: %w", err)
+		case err := <-forwardErr:
+			return time.Time{}, err
+		case result := <-incoming:
+			if result.err != nil {
+				if errors.Is(result.err, io.EOF) || ctx.Err() != nil {
+					return connectedAt, nil
+				}
+				return time.Time{}, fmt.Errorf("read central connector: %w", result.err)
+			}
+			frame := result.frame
+			_ = ws.SetReadDeadline(time.Now().Add(pongWait))
+			switch frame.Type {
+			case TypeCall:
+				go a.answerCall(connCtx, conn, write, frame)
+			case TypeTranscript:
+				go a.answerTranscript(connCtx, transcriptPath, write, frame)
+			case TypePing:
+				if err := write(Frame{Type: TypePong}); err != nil {
+					return time.Time{}, err
+				}
+			case TypePong:
+			case TypeError:
+				if frame.Error != nil {
+					a.log.Warn("central connector error", "err", frame.Error.Message)
+				}
+			default:
+				_ = write(Frame{Type: TypeError, ID: frame.ID,
+					Error: ctl.Errf(ctl.CodeBadRequest, "unknown central frame %q", frame.Type)})
+			}
 		}
 	}
 }
@@ -306,10 +402,9 @@ func (a *Agent) answerTranscript(ctx context.Context, path string, write func(Fr
 	}
 	entries, _, err := session.Read(path)
 	if err == nil {
-		if req.Head != "" {
-			entries = session.Branch(entries, req.Head)
-		}
-		reply.Entries = entries
+		page := fleet.PageRemoteTranscript(entries, req.Head, req.Before, req.Limit)
+		reply.Entries = page.Entries
+		reply.Cursor = page.Cursor
 	} else {
 		reply.Error = ctl.Errf(ctl.CodeUnexpected, "reading transcript: %v", err)
 	}

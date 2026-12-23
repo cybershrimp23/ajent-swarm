@@ -6,6 +6,8 @@
 // runs so a fresh exit stays one tap from resume: at least minEndedRows
 // always, plus every exit inside the recent window however many ran.
 import { childEnded, type SessionStatus } from '../api/types'
+import type { SessionGrouping } from '../workspace/sessionGrouping'
+import { groupSessionRows } from '../workspace/sessionGrouping'
 import {
   anchorChained,
   attentionQueue,
@@ -57,12 +59,16 @@ export interface SwitcherRow {
   groupId?: string
   groupName?: string
   groupColor?: number // palette index 1..8
+  state: string // lifecycle used by the optional host/state view grouping
+  spawnedBy: SessionStatus['spawnedBy']
+  hostId?: string
+  hostName?: string
 }
 
 // GroupedSwitcherRows is one rendered queue: its id keys and styles the
 // block, the title heads it, and the rows keep their incoming order.
 interface GroupedSwitcherRows {
-  section: SwitcherSection
+  section: string
   title: string
   rows: SwitcherRow[]
 }
@@ -106,6 +112,10 @@ export function buildSwitcherRows(
         groupId: s.groupId,
         groupName: s.groupName,
         groupColor: s.groupColor,
+        state: s.state,
+        spawnedBy: s.spawnedBy,
+        hostId: s.hostId,
+        hostName: s.hostName,
       })
       continue
     }
@@ -139,6 +149,10 @@ export function buildSwitcherRows(
         groupId: s.groupId ?? item?.groupId,
         groupName: s.groupName ?? item?.groupName,
         groupColor: s.groupColor ?? item?.groupColor,
+        state: s.state,
+        spawnedBy: s.spawnedBy,
+        hostId: s.hostId,
+        hostName: s.hostName,
       },
     })
   }
@@ -191,7 +205,17 @@ export function switcherRoute(row: SwitcherRow): string {
 // clusters group members at their earliest-ranked row, the same two passes the
 // desktop rail runs. The ended cap runs first, so clustering never rescues a
 // row the window dropped; Pinned keeps pin order. Empty queues drop out.
-export function groupSwitcherRows(rows: readonly SwitcherRow[]): GroupedSwitcherRows[] {
+export function groupSwitcherRows(
+  rows: readonly SwitcherRow[],
+  grouping: SessionGrouping = 'none',
+): GroupedSwitcherRows[] {
+  if (grouping !== 'none') {
+    return groupSessionRows(rows, grouping).map((group) => ({
+      section: group.id,
+      title: group.title,
+      rows: group.rows,
+    }))
+  }
   return sectionOrder.flatMap((section): GroupedSwitcherRows[] => {
     const matched = rows.filter((r) => r.section === section)
     // the render path enforces the ended window even when a producer skips it

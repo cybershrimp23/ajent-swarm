@@ -996,7 +996,11 @@ func (m *Manager) liveStatusLocked(sessionID string) *Status {
 // empty when no serving facts exist yet, which attributes the whole fleet.
 func (m *Manager) sessionProvider(sessionID string) string {
 	if st := m.liveStatus(sessionID); st != nil {
-		return ProviderOf(st.Model)
+		provider := ProviderOf(st.Model)
+		if st.HostID != "" {
+			return st.HostID + "\x00" + provider
+		}
+		return provider
 	}
 	return ""
 }

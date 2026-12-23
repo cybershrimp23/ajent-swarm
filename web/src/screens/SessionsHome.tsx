@@ -30,6 +30,8 @@ import { matchesQuery, normalizeQuery } from '../ui/textMatch'
 import { ModelSelect, WorkspaceSelect } from '../ui/LaunchFormFields'
 import { Toasts } from '../hooks/Toasts'
 import { useGroupWrites } from '../hooks/useGroupWrites'
+import { SessionGroupingSelect } from '../workspace/SessionGroupingSelect'
+import { groupSessionRows, type SessionGrouping } from '../workspace/sessionGrouping'
 
 type SessionStateFilter = 'all' | 'needs-input' | 'running' | 'ended'
 
@@ -96,6 +98,7 @@ export default function SessionsHome() {
   const [filter, setFilter] = useState('')
   const [stateFilter, setStateFilter] = useState<SessionStateFilter>('all')
   const [urgencyFirst, setUrgencyFirst] = useState(false)
+  const [grouping, setGrouping] = useState<SessionGrouping>('none')
   const navigate = useNavigate()
   // grouping writes report through their own stack like the rail's drops
   const { group: groupWrite, toasts } = useGroupWrites()
@@ -143,18 +146,31 @@ export default function SessionsHome() {
     return matched.sort((a, b) => rank(a) - rank(b))
   }, [sessions, query, home, stateFilter, urgencyFirst, itemsByKey])
 
+  const grouped = useMemo(() => groupSessionRows(visible, grouping), [visible, grouping])
+  const renderedVisible = useMemo(
+    () => (grouping === 'none' ? visible : grouped.flatMap((group) => group.rows)),
+    [grouped, grouping, visible],
+  )
+
   // Select all visible adds these keys to the selection, hidden rows keep theirs
-  const visibleKeys = useMemo(() => visible.map((s) => instanceKey(s.sessionId, s.pid)), [visible])
+  const visibleKeys = useMemo(
+    () => renderedVisible.map((s) => instanceKey(s.sessionId, s.pid)),
+    [renderedVisible],
+  )
   // the whole roster keeps selection through filters, only an instance that
   // leaves prunes its key
   const allKeys = useMemo(() => sessions.map((s) => instanceKey(s.sessionId, s.pid)), [sessions])
   // a shift range follows the grid the cards actually form: the rendered
   // first row's width tells the columns apart from the flat roster order
-  const rangeBetween = useCallback((anchor: string, key: string, order: readonly string[]) => {
-    const grid = gridRef.current
-    const columns = grid === null ? 1 : gridColumns(grid)
-    return columns <= 1 ? linearRange(anchor, key, order) : gridRange(anchor, key, order, columns)
-  }, [])
+  const rangeBetween = useCallback(
+    (anchor: string, key: string, order: readonly string[]) => {
+      if (grouping !== 'none') return linearRange(anchor, key, order)
+      const grid = gridRef.current
+      const columns = grid === null ? 1 : gridColumns(grid)
+      return columns <= 1 ? linearRange(anchor, key, order) : gridRange(anchor, key, order, columns)
+    },
+    [grouping],
+  )
   const selection = useListSelection(visibleKeys, allKeys, {
     rangeBetween,
     dismissSelector: '.session-card',
@@ -193,6 +209,27 @@ export default function SessionsHome() {
 
   // the roster feeds the member counts unnamed dots report
   const groupCounts = useMemo(() => groupMemberCounts(sessions), [sessions])
+  const renderCard = (s: SessionStatus) => {
+    const key = instanceKey(s.sessionId, s.pid)
+    const selected = selection.isSelected(key)
+    return (
+      <SessionCard
+        key={key}
+        status={s}
+        home={home}
+        twin={twinIds.has(s.sessionId)}
+        groupCounts={groupCounts}
+        selected={selected}
+        onSelect={(extendRange) => (extendRange ? selection.extendTo(key) : selection.toggle(key))}
+        onSelectGesture={(ev) => selection.modifierClick(key, ev)}
+        bulkIds={selected ? selectedSessionIds : undefined}
+        onContextMenuSelect={() => {
+          if (!selected) selection.pick(key)
+        }}
+        onGroup={groupWrite}
+      />
+    )
+  }
 
   // With a selection the workspace opens tile mode seeded with exactly those
   // sessions, without one it lands in the focused workspace as usual. Twin
@@ -260,6 +297,7 @@ export default function SessionsHome() {
             <option value="running">Running</option>
             <option value="ended">Ended</option>
           </select>
+          <SessionGroupingSelect value={grouping} onChange={setGrouping} />
           <label className="toggle-row">
             <input
               type="checkbox"
@@ -290,7 +328,7 @@ export default function SessionsHome() {
         </p>
       ) : (
         <div
-          className="grid"
+          className={grouping === 'none' ? 'grid' : 'session-groups'}
           ref={gridRef}
           onContextMenu={(ev) => {
             // blank grid space owns no session menu: clear the selection and
@@ -302,30 +340,16 @@ export default function SessionsHome() {
             selection.clear()
           }}
         >
-          {visible.map((s) => {
-            const key = instanceKey(s.sessionId, s.pid)
-            const selected = selection.isSelected(key)
-            return (
-              <SessionCard
-                key={key}
-                status={s}
-                home={home}
-                twin={twinIds.has(s.sessionId)}
-                groupCounts={groupCounts}
-                selected={selected}
-                onSelect={(extendRange) =>
-                  extendRange ? selection.extendTo(key) : selection.toggle(key)
-                }
-                onSelectGesture={(ev) => selection.modifierClick(key, ev)}
-                // only a selected card's menu speaks for the whole selection
-                bulkIds={selected ? selectedSessionIds : undefined}
-                onContextMenuSelect={() => {
-                  if (!selected) selection.pick(key)
-                }}
-                onGroup={groupWrite}
-              />
-            )
-          })}
+          {grouping === 'none'
+            ? visible.map(renderCard)
+            : grouped.map((group) => (
+                <section key={group.id} className="session-group" aria-label={group.title}>
+                  <h2 className="rail-section-title">
+                    {group.title} <span className="muted">({group.rows.length})</span>
+                  </h2>
+                  <div className="grid">{group.rows.map(renderCard)}</div>
+                </section>
+              ))}
         </div>
       )}
       <Toasts {...toasts} />

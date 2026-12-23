@@ -102,6 +102,14 @@ describe('MobileHome', () => {
     )
   }
 
+  it('groups rows by lifecycle state', async () => {
+    renderHome()
+    await screen.findByText('fix login flow')
+    await userEvent.selectOptions(screen.getByLabelText('Group sessions by'), 'state')
+    expect(screen.getByText('Online', { exact: false })).toBeInTheDocument()
+    expect(screen.getByText('Exited', { exact: false })).toBeInTheDocument()
+  })
+
   it('titles the tab after the launcher', async () => {
     renderHome()
 

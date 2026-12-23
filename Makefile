@@ -1,6 +1,7 @@
 export GO111MODULE = on
 
 LDFLAGS := -ldflags "-s -w"
+INSTALL_DIR ?= $(HOME)/.local/bin
 
 # Package manager for the frontend in web/ (see docs/phases/07-frontend-scaffold.md)
 PNPM ?= pnpm
@@ -32,12 +33,17 @@ test test-all: .SHELLFLAGS := -o pipefail -c
 _FILTER := | { grep -v "no test files" || true; }; exit $${PIPESTATUS[0]}
 endif
 
-.PHONY: build clean dist test test-all test-web web-check test-integration test-integration-fleet test-e2e audit release release-clean test-cover bench fmt-changed lint FORCE
+.PHONY: build install clean dist test test-all test-web web-check test-integration test-integration-fleet test-e2e audit release release-clean test-cover bench fmt-changed lint FORCE
 FORCE:
 
 build: $(WEB_STAMP) | embed-stubs
 	@mkdir -p bin
 	go build $(LDFLAGS) -o ./bin/ajent-swarm ./
+
+install: build
+	install -d "$(INSTALL_DIR)"
+	install -m 0755 bin/ajent-swarm "$(INSTALL_DIR)/ajent-swarm"
+	@echo "Installed $(INSTALL_DIR)/ajent-swarm"
 
 PLATFORMS := linux-amd64 linux-arm64 darwin-amd64 darwin-arm64
 

@@ -184,15 +184,18 @@ type msgEntries struct {
 
 // rewindSource carries what a transcript-tree read needs beside the live head.
 type rewindSource struct {
-	head string // current branch tip from the reconciled view
-	path string // transcript file the hello named
-	ok   bool   // a view exists to take the head from
+	head    string // current branch tip from the reconciled view
+	path    string // transcript file the hello named
+	entries []session.Entry
+	err     error
+	ok      bool // a view exists to take the head from
 }
 
 // entriesPage answers one paging request.
 type entriesPage struct {
 	entries []ctl.Entry
 	cursor  string
+	err     error
 }
 
 // sessionActor is the per-instance goroutine: dial, seat policy, backfill,
@@ -543,6 +546,15 @@ func (a *sessionActor) handle(m actorMsg) {
 		if a.view != nil {
 			src.head = a.view.head
 		}
+		if a.remote {
+			if a.conn == nil {
+				src.err = notReady()
+			} else {
+				ctx, cancel := context.WithTimeout(a.ctx, backfillWait)
+				src.entries, src.err = a.remoteTranscript(ctx, src.head)
+				cancel()
+			}
+		}
 		msg.reply <- src
 	}
 }
@@ -550,14 +562,20 @@ func (a *sessionActor) handle(m actorMsg) {
 // applyEvent reconciles one upstream event into the view and fans it out.
 func (a *sessionActor) applyEvent(ev ctl.Event) {
 	exited := ev.Name == ctl.EventSessionExit // always last before close
+	fresh := a.view == nil || ev.Seq > a.view.seq
 	if a.view != nil {
 		a.view.apply(ev)
 	}
-	a.hub.publishEvent(a.key.sessionID, ev)
+	if fresh {
+		a.hub.publishEvent(a.key.sessionID, ev)
+	}
 	if exited {
 		var d ctl.SessionExitData
 		_ = ev.Decode(&d)
 		a.exit(d.Reason)
+		return
+	}
+	if !fresh && !exited {
 		return
 	}
 	a.refreshStatus()

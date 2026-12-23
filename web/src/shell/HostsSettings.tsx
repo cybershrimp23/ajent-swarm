@@ -79,12 +79,18 @@ export function HostsSettings(): ReactElement {
       </form>
       {created && (
         <div className="card" role="status">
-          <strong>Save this token now. It is shown only once.</strong>
+          <strong>
+            Save this one-time registration token now. It expires at{' '}
+            {new Date(created.expiresAt).toLocaleString()} and cannot be reused.
+          </strong>
           <div className="setting-row">
             <code style={{ overflowWrap: 'anywhere' }}>{created.token}</code>
             <CopyButton text={created.token} className="" />
           </div>
-          <p>Run this command on the remote host, then paste the token when prompted:</p>
+          <p>
+            Run this once on the remote host and paste the registration token when prompted. It
+            saves the shared secret and enables a per-user systemd service:
+          </p>
           <div className="setting-row">
             <code style={{ overflowWrap: 'anywhere' }}>{created.command}</code>
             <CopyButton text={created.command} className="" />
